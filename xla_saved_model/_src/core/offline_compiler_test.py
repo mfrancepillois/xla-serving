@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for XSE offline AOT compiler across CPU, CUDA, and TPU backends."""
+"""Tests for XSE offline AOT compiler across CPU, CUDA, ROCm and TPU backends."""
 
 from collections.abc import Sequence
 import pathlib
@@ -38,6 +38,12 @@ class OfflineCompilerTest(parameterized.TestCase):
           "cuda_h100",
           "cuda",
           "h100=8",
+          True,
+      ),
+      (
+          "rocm_mi350x",
+          "rocm",
+          "mi350x=8",
           True,
       ),
       (
@@ -82,6 +88,12 @@ class OfflineCompilerTest(parameterized.TestCase):
           True,
       ),
       (
+          "rocm_mi350x",
+          "rocm",
+          "mi350x=8",
+          True,
+      ),
+      (
           "tpu_df2x2",
           "tpu",
           "df:2x2",
@@ -123,6 +135,12 @@ class OfflineCompilerTest(parameterized.TestCase):
           True,
       ),
       (
+          "rocm_mi350x",
+          "rocm",
+          "mi350x=8",
+          True,
+      ),
+      (
           "tpu_df2x2",
           "tpu",
           "df:2x2",
@@ -159,6 +177,12 @@ class OfflineCompilerTest(parameterized.TestCase):
           "cuda_h100",
           "cuda",
           "h100=8",
+          True,
+      ),
+      (
+          "rocm_mi350x",
+          "rocm",
+          "mi350x=8",
           True,
       ),
       (
@@ -217,7 +241,7 @@ class OfflineCompilerTest(parameterized.TestCase):
     self.assertEqual(artifacts[0].kept_var_idx, [0])
     self.assertIsInstance(artifacts[0].executable_version, bytes)
 
-  @parameterized.parameters("cuda", "tpu")
+  @parameterized.parameters("cuda", "rocm", "tpu")
   def test_compilation_with_attached_hardware(self, platform: str):
     """Verifies attached compilation when physical accelerator is present."""
     test_utils.require_attached_hardware(platform)
@@ -321,7 +345,7 @@ class OfflineCompilerTest(parameterized.TestCase):
     ):
       offline_compiler.create_offline_compiler_hook([])
 
-  @parameterized.parameters("rocm", "unknown_backend", "directx")
+  @parameterized.parameters("unknown_backend", "directx")
   def test_unsupported_platform_raises_error(self, invalid_platform: str):
     """Verifies ValueError when platform is completely unrecognized."""
     config = offline_compiler.TargetConfig(
@@ -459,8 +483,8 @@ class OfflineCompilerTest(parameterized.TestCase):
     with self.assertRaises(FileNotFoundError):
       offline_compiler.create_offline_compiler_hook([config])
 
-  def test_non_cuda_autotune_db_raises_value_error(self):
-    """Verifies ValueError when autotune db is given for non-CUDA platform."""
+  def test_non_gpu_autotune_db_raises_value_error(self):
+    """Verifies ValueError when autotune db is given for a non-GPU platform."""
     config = offline_compiler.TargetConfig(
         target_topology_label="tpu_with_db",
         platform="tpu",
@@ -469,8 +493,20 @@ class OfflineCompilerTest(parameterized.TestCase):
     )
     with self.assertRaisesRegex(
         ValueError,
-        "autotune_database_path is only supported for CUDA platform",
+        "autotune_database_path is only supported for GPU platforms",
     ):
+      offline_compiler.create_offline_compiler_hook([config])
+
+  @parameterized.parameters("cuda", "rocm")
+  def test_gpu_autotune_db_passes_platform_check(self, platform: str):
+    """Both GPU platforms accept an autotune db; only the path is validated."""
+    config = offline_compiler.TargetConfig(
+        target_topology_label=f"{platform}_missing_db",
+        platform=platform,
+        autotune_database_path="/tmp/does_not_exist_autotune.pb",
+    )
+    # FileNotFoundError rather than ValueError means the platform gate passed.
+    with self.assertRaises(FileNotFoundError):
       offline_compiler.create_offline_compiler_hook([config])
 
   def test_uninstantiated_optimizer_class_raises_type_error(self):
