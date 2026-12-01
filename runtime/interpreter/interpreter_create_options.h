@@ -61,8 +61,9 @@ struct InterpreterCreateOptions {
   int min_max_enqueued_batches = 1;
   std::unique_ptr<StablehloOptimizer> optimizer = nullptr;
   // The default allocator is DefaultAllocator. It can be overridden to a
-  // custom allocator which extends Allocator.
-  Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance();
+  // custom allocator which extends Allocator. Must not be null when
+  // `use_allocator_for_d2h_dest` is true.
+  Allocator* absl_nullable allocator = DefaultAllocator::GetInstance();
   // If true, also passes `allocator` to `StableHloRunnerOp` for allocating
   // device-to-host (D2H) destination `HostBuffer`s. When false (default), D2H
   // destination `HostBuffer`s use `DefaultAllocator`.
