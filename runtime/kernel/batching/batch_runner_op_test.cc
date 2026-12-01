@@ -42,6 +42,7 @@
 #include "runtime/core/batching/batch_stats.h"  // from @xla_serving
 #include "runtime/core/batching/shared_batch_scheduler.h"  // from @xla_serving
 #include "runtime/core/default_allocator.h"  // from @xla_serving
+#include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer_matcher.h"  // from @xla_serving
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
@@ -1618,6 +1619,149 @@ TEST_F(BatchRunnerOpWarmupTest, PadVariableLengthInputs) {
     EXPECT_EQ(executed_batch_size_reader_->Delta(
                   kModelName, absl::StrCat(kModelVersion), batch_size_str),
               0);
+  }
+}
+
+TEST_F(BatchRunnerOpTest, RunRejectsMismatchedInputDTypeWithoutPoisoningBatch) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      const std::string stablehlo_str,
+      helper_->GetStableHloStrFromDataDependency(kSimpleModelWithBatchingPath));
+  stablehlo_spec_->mlir_module = stablehlo_str;
+  TF_ASSERT_OK(
+      helper_->RegisterVariable(y_, {0}, replicated_sharding_.ToProto(), "y"));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> runner,
+      helper_->MakeRunnerOp(stablehlo_spec_, assigned_devices_));
+
+  auto thread_pool = std::make_unique<tsl::thread::ThreadPool>(
+      tsl::Env::Default(), tsl::ThreadOptions(), "IfrtWorkerThreadPool",
+      /*num_threads=*/4);
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(runner));
+  BatchRunnerOpOptions options{
+      .num_batch_threads = 1,
+      .max_enqueued_batches = 4,
+      .max_batch_size = 8,
+      .batch_timeout_micros = 50000,
+      .allowed_batch_sizes = {1, 2, 4, 8},
+      .allocator = allocator_,
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> batch_runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), options,
+                          thread_pool.get()));
+  auto* async_runner = dynamic_cast<CancellableAsyncKernel*>(
+      batch_runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  std::vector<Value> valid_inputs{Value(x_)};
+  std::vector<Value> wrong_dtype_inputs{Value(
+      AsHostBuffer<double>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2})))};
+  std::vector<Value> uninit_inputs{Value(HostBuffer())};
+  std::vector<Value> extra_inputs{Value(x_), Value(x_)};
+
+  Kernel::ExecuteContext valid_ctx{.inputs = absl::MakeSpan(valid_inputs)};
+  Kernel::ExecuteContext wrong_ctx{
+      .inputs = absl::MakeSpan(wrong_dtype_inputs)};
+  Kernel::ExecuteContext uninit_ctx{.inputs = absl::MakeSpan(uninit_inputs)};
+  Kernel::ExecuteContext extra_ctx{.inputs = absl::MakeSpan(extra_inputs)};
+
+  tsl::Future<> valid_future = async_runner->RunAsync(valid_ctx);
+  tsl::Future<> wrong_future = async_runner->RunAsync(wrong_ctx);
+  tsl::Future<> uninit_future = async_runner->RunAsync(uninit_ctx);
+  tsl::Future<> extra_future = async_runner->RunAsync(extra_ctx);
+
+  EXPECT_THAT(wrong_future.Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       testing::HasSubstr("has dtype")));
+  EXPECT_THAT(uninit_future.Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       testing::HasSubstr("uninitialized HostBuffer")));
+  EXPECT_THAT(extra_future.Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       testing::HasSubstr(
+                           "BatchRunnerOp expected 1 inputs, but got 2")));
+  TF_ASSERT_OK(valid_future.Await());
+  EXPECT_THAT(
+      valid_ctx.outputs,
+      ElementsAre(ValueOfType<HostBuffer>(HostBufferEq(expected_out_0_))));
+}
+
+TEST(BatchRunnerOpIdentityKernelTest,
+     ValidatesInputSignatureAndFallbackInitialization) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_threads",
+                                      /*num_threads=*/2);
+
+  // 1. Exercise `check_sig_dtypes` when `options.input_signature` is set.
+  {
+    KernelBuilderContext context;
+    TF_ASSERT_OK(context.SetConfig(kNumKernelInputs, 1));
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Kernel> identity_kernel,
+                            IdentityKernel::Create(context));
+    std::vector<std::unique_ptr<Kernel>> batched_graph;
+    batched_graph.push_back(std::move(identity_kernel));
+    BatchRunnerOpOptions options{
+        .input_signature = {MetaArgSpec{
+            .spec = ArgSpec{
+                .dtype = xla::ifrt::DType(xla::ifrt::DType::Kind::kF32),
+                .sharding = xla::HloSharding::Replicate()}}},
+        .num_batch_threads = 1,
+        .max_enqueued_batches = 4,
+        .max_batch_size = 4,
+        .batch_timeout_micros = 10000,
+        .allowed_batch_sizes = {1, 2, 4},
+        .allocator = DefaultAllocator::GetInstance(),
+    };
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Kernel> runner_op,
+        CreateBatchRunnerOp(std::move(batched_graph), options, &thread_pool));
+    auto* async_runner = dynamic_cast<CancellableAsyncKernel*>(runner_op.get());
+    ASSERT_NE(async_runner, nullptr);
+
+    std::vector<Value> wrong_inputs{
+        Value(AsHostBuffer<int32_t>({1, 2}, xla::ifrt::Shape({1, 2})))};
+    Kernel::ExecuteContext wrong_ctx{.inputs = absl::MakeSpan(wrong_inputs)};
+    EXPECT_THAT(async_runner->RunAsync(wrong_ctx).Await(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         testing::HasSubstr("has dtype")));
+  }
+
+  // 2. Exercise fallback initialization check when neither `input_signature`
+  // nor `GetInputDTypes()` is populated.
+  {
+    KernelBuilderContext context;
+    TF_ASSERT_OK(context.SetConfig(kNumKernelInputs, 1));
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Kernel> identity_kernel,
+                            IdentityKernel::Create(context));
+    std::vector<std::unique_ptr<Kernel>> batched_graph;
+    batched_graph.push_back(std::move(identity_kernel));
+    BatchRunnerOpOptions options{
+        .num_batch_threads = 1,
+        .max_enqueued_batches = 4,
+        .max_batch_size = 4,
+        .batch_timeout_micros = 10000,
+        .allowed_batch_sizes = {1, 2, 4},
+        .allocator = DefaultAllocator::GetInstance(),
+    };
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Kernel> runner_op,
+        CreateBatchRunnerOp(std::move(batched_graph), options, &thread_pool));
+    auto* async_runner = dynamic_cast<CancellableAsyncKernel*>(runner_op.get());
+    ASSERT_NE(async_runner, nullptr);
+
+    std::vector<Value> uninit_inputs{Value(HostBuffer())};
+    Kernel::ExecuteContext uninit_ctx{.inputs = absl::MakeSpan(uninit_inputs)};
+    EXPECT_THAT(async_runner->RunAsync(uninit_ctx).Await(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         testing::HasSubstr("uninitialized HostBuffer")));
+
+    std::vector<Value> valid_inputs{
+        Value(AsHostBuffer<int32_t>({7, 8}, xla::ifrt::Shape({1, 2})))};
+    Kernel::ExecuteContext valid_ctx{.inputs = absl::MakeSpan(valid_inputs)};
+    TF_ASSERT_OK(async_runner->RunAsync(valid_ctx).Await());
+    EXPECT_THAT(valid_ctx.outputs,
+                ElementsAre(ValueOfType<HostBuffer>(
+                    HostBufferEq(valid_inputs[0].Get<HostBuffer>()))));
   }
 }
 

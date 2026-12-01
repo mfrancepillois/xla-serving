@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @abseil-cpp
 #include "absl/base/thread_annotations.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/functional/any_invocable.h"  // from @abseil-cpp
@@ -33,6 +34,7 @@
 #include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
 #include "runtime/kernel/kernel_io_data_type.h"  // from @xla_serving
+#include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 
 namespace xla_serving {
@@ -102,6 +104,13 @@ class Kernel {
   // Returns the output signature of the kernel. Returns nullptr if not set.
   const FlatSignature* output_signature() const {
     return output_signature_.get();
+  }
+
+  // Returns expected per-input dtypes when statically known, or an empty span.
+  // The returned span is valid for the lifetime of this kernel instance.
+  virtual absl::Span<const xla::ifrt::DType> GetInputDTypes() const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return {};
   }
 
   // Returns the number of inputs  of the kernel.

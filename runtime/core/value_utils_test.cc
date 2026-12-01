@@ -17,12 +17,15 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/status/status.h"  // from @abseil-cpp
+#include "absl/status/status_matchers.h"  // from @abseil-cpp
 #include "runtime/core/device_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
@@ -32,6 +35,7 @@
 #include "xla/python/ifrt/device.h"  // from @xla
 #include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
+#include "xla/python/ifrt/memory.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
@@ -41,7 +45,9 @@
 namespace xla_serving {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 // A move-only type to test the move-only type support.
 class MoveOnly {
@@ -306,6 +312,53 @@ TEST(ValueUtilsTest, NonBufferValueReturnsError) {
       xla_serving::Bitcast(Value(123), xla::ifrt::DType(xla::ifrt::DType::Kind::kF32),
                    xla::ifrt::Shape({1}))
           .ok());
+}
+
+TEST(ValueUtilsTest, ValidateBufferValueInitializedAndDType) {
+  const xla::ifrt::DType f32_dtype(xla::ifrt::DType::Kind::kF32);
+  const xla::ifrt::DType s32_dtype(xla::ifrt::DType::Kind::kS32);
+  const auto label = [] { return std::string("Input #0"); };
+
+  EXPECT_THAT(ValidateBufferValueInitialized(Value(), label),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Input #0 is unset")));
+  EXPECT_THAT(ValidateBufferValueInitialized(Value(HostBuffer()), label),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("uninitialized HostBuffer")));
+  EXPECT_THAT(ValidateBufferValueInitialized(Value(DeviceBuffer{}), label),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("uninitialized DeviceBuffer")));
+  TF_EXPECT_OK(ValidateBufferValueInitialized(Value(123), label));
+  TF_EXPECT_OK(ValidateBufferValueDType(Value(123), f32_dtype, label));
+
+  Value valid_hb(HostBuffer(f32_dtype, xla::ifrt::Shape({2})));
+  TF_EXPECT_OK(ValidateBufferValueDType(valid_hb, f32_dtype, label));
+  EXPECT_THAT(ValidateBufferValueDType(valid_hb, s32_dtype, label),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has dtype")));
+
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::ifrt::Client> client,
+                          xla::ifrt::test_util::GetClient());
+  xla::ifrt::Device* device = client->addressable_devices().at(0);
+  xla::ifrt::ShardingRef sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device, xla::ifrt::MemoryKind());
+  std::vector<float> data = {1.0f};
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::ArrayRef array,
+      client->MakeArrayFromHostBuffer(
+          data.data(), f32_dtype, xla::ifrt::Shape({1}),
+          /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/{}));
+  Value valid_db(DeviceBuffer{
+      .ifrt_client = client,
+      .ifrt_array = std::move(array),
+      .sharding = std::move(sharding),
+  });
+  TF_EXPECT_OK(ValidateBufferValueDType(valid_db, f32_dtype, label));
+  EXPECT_THAT(ValidateBufferValueDType(valid_db, s32_dtype, label),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has dtype")));
 }
 
 }  // namespace

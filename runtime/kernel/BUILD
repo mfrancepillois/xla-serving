@@ -102,6 +102,7 @@ cc_library(
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/types:span",
         "@xla//xla/pjrt:pjrt_future",
+        "@xla//xla/python/ifrt",
         "@xla//xla/tsl/concurrency:future",
         "@xla//xla/tsl/platform:errors",
         "@xla//xla/tsl/platform:statusor",
@@ -141,10 +142,10 @@ cc_library(
         "@xla_serving//runtime/core:ifrt_loaded_variable_registry",
         "@xla_serving//runtime/core:stablehlo",
         "@xla_serving//runtime/core:stablehlo_runner_base",
+        "@xla_serving//runtime/core:stablehlo_utils",
         "@xla_serving//runtime/core:value",
         "@xla_serving//runtime/core/streaming:utils",
         "@xla_serving//runtime/interpreter:manifest_utils",
-        "@xla_serving//runtime/interpreter:run_options",
     ],
 )
 

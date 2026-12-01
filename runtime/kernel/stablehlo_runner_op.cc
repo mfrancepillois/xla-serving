@@ -14,6 +14,7 @@
 
 #include "runtime/kernel/stablehlo_runner_op.h"  // from @xla_serving
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -36,15 +37,16 @@
 #include "runtime/core/ifrt_loaded_variable_registry.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
 #include "runtime/core/stablehlo_runner_base.h"  // from @xla_serving
+#include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/streaming/utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/interpreter/manifest_utils.h"  // from @xla_serving
-#include "runtime/interpreter/run_options.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_constants.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
+#include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/executable.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -205,6 +207,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> StableHloRunnerOp::Create(
     return allocator_status.status();
   }
 
+  const size_t num_weights = weights.size();
   StableHloRunnerOptions base_options{
       .client = std::move(ifrt_client),
       .thread_pool = thread_pool,
@@ -232,11 +235,24 @@ absl::StatusOr<std::unique_ptr<Kernel>> StableHloRunnerOp::Create(
   TF_ASSIGN_OR_RETURN(
       std::unique_ptr<StableHloRunnerBase> stablehlo_runner,
       StableHloRunnerFactoryRegistry::GetGlobalRegistry().Create(
-          mode, context, std::move(stablehlo), std::move(base_options)));
+          mode, context, stablehlo, std::move(base_options)));
 
-  return absl::WrapUnique(new StableHloRunnerOp(std::move(stablehlo_runner),
-                                                std::move(input_sig),
-                                                std::move(output_sig)));
+  std::vector<xla::ifrt::DType> input_dtypes;
+  if (!stablehlo->specs().empty()) {
+    const std::vector<ArgSpec>& spec_inputs = stablehlo->specs()[0].inputs;
+    const size_t num_user_inputs =
+        static_cast<size_t>(stablehlo_runner->GetNumInputs());
+    if (num_weights + num_user_inputs <= spec_inputs.size()) {
+      input_dtypes.reserve(num_user_inputs);
+      for (size_t i = 0; i < num_user_inputs; ++i) {
+        input_dtypes.push_back(spec_inputs[num_weights + i].dtype);
+      }
+    }
+  }
+
+  return absl::WrapUnique(new StableHloRunnerOp(
+      std::move(stablehlo_runner), std::move(input_sig), std::move(output_sig),
+      std::move(input_dtypes)));
 }
 
 std::string StableHloRunnerOp::Name() const { return "StableHloRunnerOp"; }

@@ -16,10 +16,12 @@
 #define XLA_SERVING_RUNTIME_VALUE_UTILS_H_
 
 #include <algorithm>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/functional/function_ref.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
@@ -40,6 +42,25 @@ absl::StatusOr<Value> Reshape(Value&& value,
 // reinterpreted with the dtype specified. Supports HostBuffer and DeviceBuffer.
 absl::StatusOr<Value> Bitcast(Value&& value, xla::ifrt::DType dtype,
                              const xla::ifrt::Shape& shape);
+
+// Canonical `Value`-level buffer validation helpers shared across runtime
+// entry points (e.g. `Interpreter` and `BatchRunnerOp`). `label_fn` is invoked
+// lazily only when constructing an error message so the happy path performs no
+// string allocations.
+//
+// Validates that `value` is populated and, when it holds a `HostBuffer` or
+// `DeviceBuffer`, that the underlying buffer is initialized. Other `Value`
+// payload types are left to downstream kernel validation.
+absl::Status ValidateBufferValueInitialized(
+    const Value& value, absl::FunctionRef<std::string()> label_fn);
+
+// Validates that `value` satisfies `ValidateBufferValueInitialized` and, when
+// it holds a `HostBuffer` or `DeviceBuffer`, that its dtype matches
+// `expected_dtype`. Other `Value` payload types are left to downstream kernel
+// validation.
+absl::Status ValidateBufferValueDType(
+    const Value& value, xla::ifrt::DType expected_dtype,
+    absl::FunctionRef<std::string()> label_fn);
 
 namespace internal {
 

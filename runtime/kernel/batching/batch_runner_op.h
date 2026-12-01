@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
@@ -37,6 +38,7 @@
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
 #include "runtime/kernel/kernel_io_data_type.h"  // from @xla_serving
+#include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 #include "tsl/platform/refcount.h"  // from @tsl
@@ -117,6 +119,13 @@ class BatchRunnerOp : public CancellableAsyncKernel {
 
   int GetNumInputs() const override {
     return batch_resource_->batched_graph().front()->GetNumInputs();
+  }
+
+  absl::Span<const xla::ifrt::DType> GetInputDTypes() const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND override {
+    return batch_resource_->batched_graph().empty()
+               ? absl::Span<const xla::ifrt::DType>()
+               : batch_resource_->batched_graph().front()->GetInputDTypes();
   }
 
   int GetNumOutputs() const override {

@@ -14,6 +14,7 @@
 
 #include "runtime/kernel/batching/batch_runner_op.h"  // from @xla_serving
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,7 +32,6 @@
 #include "runtime/core/batching/shared_batch_scheduler.h"  // from @xla_serving
 #include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
-#include "runtime/core/streaming/utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/core/value_utils.h"  // from @xla_serving
 #include "runtime/interpreter/context.h"  // from @xla_serving
@@ -40,9 +40,9 @@
 #include "runtime/kernel/batching/warmup.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
+#include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/platform/errors.h"  // from @xla
-#include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 #include "tsl/platform/random.h"  // from @tsl
 #include "tsl/platform/refcount.h"  // from @tsl
@@ -113,6 +113,14 @@ XlaServingBatchResource::GetInputsToBatch(
   if (positional_inputs.empty()) {
     return absl::InvalidArgumentError("Batching inputs cannot be empty.");
   }
+  if (!batched_graph_.empty()) {
+    const int expected_num_inputs = batched_graph_.front()->GetNumInputs();
+    if (positional_inputs.size() != static_cast<size_t>(expected_num_inputs)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("BatchRunnerOp expected ", expected_num_inputs,
+                       " inputs, but got ", positional_inputs.size(), "."));
+    }
+  }
   return positional_inputs;
 }
 
@@ -136,6 +144,32 @@ tsl::Future<> BatchRunnerOp::RunAsyncInternal(ExecuteContext& context) {
       },
       tsl::profiler::ContextType::kJaxServingExecutor);
   context.metadata.trace_id = trace_me.GetContextId();
+
+  const FlatSignature* input_sig = input_signature();
+  const absl::Span<const xla::ifrt::DType> kernel_input_dtypes =
+      GetInputDTypes();
+  const bool check_sig_dtypes =
+      input_sig != nullptr &&
+      input_sig->specs().size() == context.inputs.size();
+  const bool check_kernel_dtypes =
+      !check_sig_dtypes && kernel_input_dtypes.size() == context.inputs.size();
+  for (size_t i = 0; i < context.inputs.size(); ++i) {
+    auto label_fn = [i] { return absl::StrCat("Batching input ", i); };
+    absl::Status input_status;
+    if (check_sig_dtypes) {
+      input_status = ValidateBufferValueDType(
+          context.inputs[i], input_sig->specs()[i].spec.dtype, label_fn);
+    } else if (check_kernel_dtypes) {
+      input_status = ValidateBufferValueDType(
+          context.inputs[i], kernel_input_dtypes[i], label_fn);
+    } else {
+      input_status =
+          ValidateBufferValueInitialized(context.inputs[i], label_fn);
+    }
+    if (!input_status.ok()) {
+      return tsl::Future<>(std::move(input_status));
+    }
+  }
 
   auto [promise, future] = tsl::MakePromise<>();
   auto create_batch_task_fn = []() {
