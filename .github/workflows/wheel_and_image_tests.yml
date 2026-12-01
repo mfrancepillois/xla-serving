@@ -67,7 +67,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
 
     steps:
       - name: Checkout repository
@@ -116,7 +116,7 @@ jobs:
       matrix:
         python_version: ["3.12", "3.13", "3.14"]
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
       PYTHON_VERSION: ${{ matrix.python_version }}
@@ -277,7 +277,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     env:
       GCS_DOCKER_DIR: ${{ inputs.gcs_docker_dir }}
 
@@ -365,7 +365,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
       GCS_DOCKER_DIR: ${{ inputs.gcs_docker_dir }}
@@ -530,7 +530,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
       options: --gpus all --shm-size 2g
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
@@ -703,7 +703,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
       # --privileged exposes the TPU device nodes to the container.
       options: --init --privileged
     env:

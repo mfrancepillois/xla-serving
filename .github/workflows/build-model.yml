@@ -24,7 +24,7 @@ jobs:
     name: "Build XLA SavedModel (Python ${{ matrix.python-version }}, jax ${{ matrix.jax-version }})"
     runs-on: linux-x86-n4-16
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     strategy:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
@@ -144,7 +144,7 @@ jobs:
     name: "Build XLA SavedModel LLM Module (Python ${{ matrix.python-version }}, jax ${{ matrix.jax-version }})"
     runs-on: linux-x86-n4-16
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:0ad60e35d5870853c4c463f1c23dff6ed2dbfe3b1f708406c25a7606a5cae078
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     needs: build-and-test
     strategy:
       matrix:
