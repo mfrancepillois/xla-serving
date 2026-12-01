@@ -82,6 +82,7 @@
 #include "xla/python/ifrt/test_util.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
+#include "xla/tsl/concurrency/ref_count.h"  // from @xla
 #include "xla/tsl/framework/serving_device_selector.h"  // from @xla
 #include "xla/tsl/framework/test_util/mock_serving_device_selector.h"  // from @xla
 #include "xla/tsl/lib/monitoring/cell_reader.h"  // from @xla
@@ -1589,6 +1590,34 @@ TEST_F(StableHloRunnerExecuteOptionsTest, ExecuteWithDeviceBufferInputsPasses) {
     EXPECT_THAT(output_values[i].Get<HostBuffer>(),
                 HostBufferEq(expected_outputs[i]));
   }
+}
+
+TEST_F(StableHloRunnerExecuteOptionsTest,
+       ExecuteRejectsDeviceBufferWithNullClient) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateRunner());
+
+  const xla::ifrt::Shape input0_shape({2, 2});
+  auto null_client_array =
+      tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>();
+  ON_CALL(*null_client_array, shape())
+      .WillByDefault(::testing::ReturnRef(input0_shape));
+  ON_CALL(*null_client_array, dtype())
+      .WillByDefault(
+          ::testing::Return(xla::ifrt::DType(xla::ifrt::DType::kF32)));
+  ON_CALL(*null_client_array, client())
+      .WillByDefault(::testing::Return(nullptr));
+
+  std::vector<Value> input_values = {
+      Value(xla_serving::DeviceBuffer{.ifrt_array = std::move(null_client_array)}),
+      Value(AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+                                 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0},
+                                xla::ifrt::Shape({2, 8})))};
+
+  EXPECT_THAT(
+      runner->Execute(input_values, RunContext{}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               ::testing::HasSubstr("input IFRT client (<null>)")));
 }
 
 // A host buffer for one output only: that output is copied into the caller's

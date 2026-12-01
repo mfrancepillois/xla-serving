@@ -55,6 +55,7 @@
 #include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/executable.h"  // from @xla
+#include "xla/python/ifrt/memory.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
@@ -310,6 +311,28 @@ class StableHloRunnerBase {
     CachedExecutableBundle& operator=(const CachedExecutableBundle& other) =
         delete;
 
+    // Helper method to resolve and retrieve the input argument sharding layout.
+    // If the executable is portable, it looks up the pre-populated sharding
+    // for the specified target device ID. Otherwise, it returns the
+    // universally cached argument shardings.
+    absl::StatusOr<absl::Span<const xla::ifrt::ShardingRef>> GetArgShardings(
+        xla::ifrt::DeviceId device_id) const {
+      if (const auto* portable_map =
+              std::get_if<PortableShardingMap>(&arg_shardings)) {
+        auto it = portable_map->find(device_id);
+        if (it != portable_map->end()) {
+          return absl::MakeConstSpan(it->second);
+        }
+        return absl::InternalError(absl::StrCat(
+            "No portable single device arg sharding found for device ",
+            device_id.value()));
+      } else if (const auto* sharding_list =
+                     std::get_if<ShardingList>(&arg_shardings)) {
+        return absl::MakeConstSpan(*sharding_list);
+      }
+      return absl::InternalError("Arg shardings are uninitialized.");
+    }
+
     // Helper method to resolve and retrieve the output sharding layout.
     // If the executable is portable, it looks up the pre-populated sharding
     // for the specified target device ID. Otherwise, it simply returns the
@@ -331,6 +354,25 @@ class StableHloRunnerBase {
       }
       return absl::InternalError("Output shardings are uninitialized.");
     }
+
+    // Lazily queries and caches the per-parameter memory kinds declared by
+    // `ifrt_executable` (when PjRt-backed and supported). Returns
+    // `std::nullopt` if the executable is not PjRt-backed or does not
+    // implement `GetParameterMemoryKinds()`.
+    absl::StatusOr<std::optional<absl::Span<const xla::ifrt::MemoryKind>>>
+    GetParameterMemoryKinds() const;
+
+   private:
+    // Stored behind `unique_ptr` so `CachedExecutableBundle` remains movable
+    // (`absl::once_flag` is neither copyable nor movable).
+    struct ParameterMemoryKindsCache {
+      absl::once_flag once;
+      absl::StatusOr<std::optional<std::vector<xla::ifrt::MemoryKind>>>
+          memory_kinds;
+    };
+    mutable std::unique_ptr<ParameterMemoryKindsCache>
+        parameter_memory_kinds_cache_ =
+            std::make_unique<ParameterMemoryKindsCache>();
   };
 
   using SharedCachedExecutableBundle = std::shared_ptr<CachedExecutableBundle>;
