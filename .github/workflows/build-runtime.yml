@@ -61,8 +61,11 @@ jobs:
       - name: Build and Test XLA Serving Runtime
         if: github.event_name != 'pull_request' || steps.filter.outputs.runtime == 'true'
         run: |
+          # Disable sandbox directory reuse to avoid Bazel 8.7.0 input-staging
+          # `File exists` collisions on sharded tests under container OverlayFS.
           bazel --nosystem_rc test -c opt --test_output=errors //runtime/... //data/... \
             --config=remote_cache_readonly \
+            --noreuse_sandbox_directories \
             --output_filter=DONT_MATCH_ANYTHING \
             --ui_event_filters=-warning \
             --show_progress_rate_limit=30 \
