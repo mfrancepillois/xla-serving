@@ -214,6 +214,7 @@ cc_library(
         "@xla_serving//runtime/core:stablehlo",
         "@xla_serving//runtime/core:stablehlo_utils",
         "@xla_serving//runtime/core:value",
+        "@xla_serving//runtime/core:value_utils",
         "@xla_serving//runtime/core/batching:batch_scheduler",
         "@xla_serving//runtime/core/streaming",
         "@xla_serving//runtime/data_loader",

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -60,6 +61,7 @@
 #include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/streaming/stream.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
+#include "runtime/core/value_utils.h"  // from @xla_serving
 #include "runtime/data_loader/data_loader.h"  // from @xla_serving
 #include "runtime/interpreter/bundle_interpreter.h"  // from @xla_serving
 #include "runtime/interpreter/context.h"  // from @xla_serving
@@ -963,6 +965,83 @@ bool ComponentUsesInputAliasing(
       });
 }
 
+// Formats a human-readable argument label (including the argument name when
+// available) for input validation error messages.
+std::string FormatInputLabel(absl::string_view pipeline_name,
+                             const MetaArgSpec& arg_spec, size_t index) {
+  if (arg_spec.name.has_value()) {
+    return absl::StrCat("Input #", index, " (\"", *arg_spec.name,
+                        "\") for pipeline \"", pipeline_name, "\"");
+  }
+  return absl::StrCat("Input #", index, " for pipeline \"", pipeline_name,
+                      "\"");
+}
+
+// Validates that `inputs` matches the entry kernel's expected arity and, when
+// `input_signature` matches that arity, per-argument `HostBuffer` or
+// `DeviceBuffer` dtypes before executing a positional/flattened pipeline. When
+// a converted preprocessing kernel changes the entry arity without rewriting
+// `input_signature`, `graph[0]->GetNumInputs()` is authoritative and the entry
+// kernel validates its own framework tensor specs.
+absl::Status ValidateVectorInputDTypes(absl::string_view pipeline_name,
+                                       const FlatSignature& input_signature,
+                                       const KernelGraph& graph,
+                                       absl::Span<const Value> inputs) {
+  const std::vector<MetaArgSpec>& specs = input_signature.specs();
+  const size_t expected_num_inputs =
+      graph.empty() ? specs.size()
+                    : static_cast<size_t>(graph[0]->GetNumInputs());
+  if (inputs.size() != expected_num_inputs) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Expected ", expected_num_inputs,
+                     " inputs for pipeline \"", pipeline_name, "\", got ",
+                     inputs.size(), "."));
+  }
+  if (specs.size() != expected_num_inputs) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      TF_RETURN_IF_ERROR(
+          ValidateBufferValueInitialized(inputs[i], [pipeline_name, i] {
+            return absl::StrCat("Input #", i, " for pipeline \"", pipeline_name,
+                                "\"");
+          }));
+    }
+    return absl::OkStatus();
+  }
+  for (size_t i = 0; i < specs.size(); ++i) {
+    TF_RETURN_IF_ERROR(
+        ValidateBufferValueDType(inputs[i], specs[i].spec.dtype,
+                                 [pipeline_name, &specs, i] {
+                                   return FormatInputLabel(pipeline_name,
+                                                           specs[i], i);
+                                 }));
+  }
+  return absl::OkStatus();
+}
+
+// Validates buffer dtypes for all named entries in `keyword_inputs` that match
+// `input_signature`. Unknown keys are ignored to preserve compatibility with
+// keyword-arguments execution.
+absl::Status ValidateKeywordInputDTypes(
+    absl::string_view pipeline_name, const FlatSignature& input_signature,
+    const absl::flat_hash_map<std::string, Value>& keyword_inputs) {
+  const std::vector<MetaArgSpec>& specs = input_signature.specs();
+  for (size_t i = 0; i < specs.size(); ++i) {
+    if (!specs[i].name.has_value()) {
+      continue;
+    }
+    auto it = keyword_inputs.find(*specs[i].name);
+    if (it != keyword_inputs.end()) {
+      TF_RETURN_IF_ERROR(
+          ValidateBufferValueDType(it->second, specs[i].spec.dtype,
+                                   [pipeline_name, &specs, i] {
+                                     return FormatInputLabel(pipeline_name,
+                                                             specs[i], i);
+                                   }));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<Interpreter>> Interpreter::Create(
@@ -1764,6 +1843,9 @@ absl::StatusOr<std::vector<Value>> Interpreter::Run(
         run_options, std::move(resolved_placements), callback_id_);
 
     if (graph_bundle->keyword_arguments_execution) {
+      TF_RETURN_IF_ERROR(ValidateKeywordInputDTypes(
+          graph_bundle->pipeline_name, graph_bundle->signature.input_signature,
+          keyword_inputs));
       absl::flat_hash_map<std::string, Value> keyword_outputs;
       TF_ASSIGN_OR_RETURN(
           keyword_outputs,
@@ -1787,6 +1869,9 @@ absl::StatusOr<std::vector<Value>> Interpreter::Run(
       return outputs;
     }
     if (keyword_inputs.empty()) {
+      TF_RETURN_IF_ERROR(ValidateVectorInputDTypes(
+          graph_bundle->pipeline_name, graph_bundle->signature.input_signature,
+          *graph, positional_inputs));
       return ExecuteLinearGraph(std::move(run_context), positional_inputs,
                                 *graph, create_options_->model_name,
                                 create_options_->model_version);
@@ -1794,6 +1879,9 @@ absl::StatusOr<std::vector<Value>> Interpreter::Run(
     TF_ASSIGN_OR_RETURN(std::vector<Value> inputs,
                         ConvertToVectorInputs(*graph_bundle, positional_inputs,
                                               keyword_inputs));
+    TF_RETURN_IF_ERROR(ValidateVectorInputDTypes(
+        graph_bundle->pipeline_name, graph_bundle->signature.input_signature,
+        *graph, inputs));
     return ExecuteLinearGraph(std::move(run_context), inputs, *graph,
                               create_options_->model_name,
                               create_options_->model_version);
@@ -1874,6 +1962,13 @@ tsl::Future<std::vector<Value>> Interpreter::RunAsync(
         run_options, std::move(resolved_placements), callback_id_);
 
     if (keyword_inputs.empty()) {
+      if (absl::Status status = ValidateVectorInputDTypes(
+              (*graph_bundle)->pipeline_name,
+              (*graph_bundle)->signature.input_signature, **graph,
+              positional_inputs);
+          !status.ok()) {
+        return tsl::Future<std::vector<Value>>(std::move(status));
+      }
       return AsyncExecuteLinearGraph(
           std::move(run_context), positional_inputs, **graph,
           create_options_->execute_worker_thread_pool,
@@ -1883,6 +1978,12 @@ tsl::Future<std::vector<Value>> Interpreter::RunAsync(
         **graph_bundle, positional_inputs, keyword_inputs);
     if (!inputs.ok()) {
       return tsl::Future<std::vector<Value>>(inputs.status());
+    }
+    if (absl::Status status = ValidateVectorInputDTypes(
+            (*graph_bundle)->pipeline_name,
+            (*graph_bundle)->signature.input_signature, **graph, *inputs);
+        !status.ok()) {
+      return tsl::Future<std::vector<Value>>(std::move(status));
     }
     return AsyncExecuteLinearGraph(std::move(run_context), *inputs, **graph,
                                    create_options_->execute_worker_thread_pool,
