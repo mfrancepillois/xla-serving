@@ -80,10 +80,11 @@ struct DeviceArenaEntry {
   // Size in bytes of `on_device_shape` in device memory (queried via
   // `CommonPjRtClient::GetOnDeviceBytesCount`).
   int64_t on_device_bytes;
-  // Pointer to the start of the tensor's data in the source HostBuffer.
-  const void* data;
-  // Byte strides of the source HostBuffer along each dimension.
+  // Byte strides of `source_buffer` along each dimension.
   absl::InlinedVector<int64_t, 4> byte_strides;
+  // Host source buffer providing the data pointer and keeping backing host
+  // memory alive until async individual H2D transfers complete.
+  HostBuffer source_buffer;
 };
 
 // Checks sharding-agnostic `HostBuffer` and `MemoryKind` properties to
@@ -175,24 +176,6 @@ absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> AllocateHostBuffer(
   return host_buffer;
 }
 
-// Allocates and linearizes the host source buffer for transferring a single
-// `entry` into a `slice_size`-byte device-arena slice on `pjrt_device`.
-absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> PrepareIndividualHostBuffer(
-    xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
-    xla::HostMemoryAllocator* absl_nonnull host_allocator,
-    xla::PjRtDevice* absl_nonnull pjrt_device,
-    xla::PjRtMemorySpace* absl_nonnull memory_space, int64_t slice_size,
-    const DeviceArenaEntry& entry) {
-  TF_ASSIGN_OR_RETURN(xla::HostMemoryAllocator::OwnedPtr host_buffer,
-                      AllocateHostBuffer(common_pjrt_client, host_allocator,
-                                         pjrt_device, slice_size));
-  TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
-      absl::MakeSpan(host_buffer.get(), slice_size), entry.data,
-      entry.byte_strides, entry.on_device_shape,
-      /*dynamic_sizes=*/{}, memory_space));
-  return host_buffer;
-}
-
 // Allocates a single device arena on `pjrt_device`, coalesces entries up to
 // `individual_transfer_threshold_in_bytes` through a shared host arena into a
 // single H2D transfer, transfers larger entries individually into their aligned
@@ -267,8 +250,8 @@ TransferEntriesToDevice(
       const xla::PjRtRawBufferInterface::SliceInfo& slice = coalesced_slices[i];
       uint8_t* arena_destination = host_arena.get() + slice.offset;
       TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
-          absl::MakeSpan(arena_destination, slice.size), entry.data,
-          entry.byte_strides, entry.on_device_shape,
+          absl::MakeSpan(arena_destination, slice.size),
+          entry.source_buffer.base(), entry.byte_strides, entry.on_device_shape,
           /*dynamic_sizes=*/{}, memory_space));
     }
 
@@ -292,27 +275,26 @@ TransferEntriesToDevice(
     }
   }
 
-  // 2. Prepare and transfer entries at `individual_indices` individually into
-  // their slices of `device_raw_buffer`.
+  // 2. Transfer entries at `individual_indices` individually into their slices
+  // of `device_raw_buffer` via PJRT's host-buffer linearization path.
   for (size_t i = 0; i < individual_indices.size(); ++i) {
     const size_t entry_idx = individual_indices[i];
     DeviceArenaEntry& entry = entries[entry_idx];
     const xla::PjRtRawBufferInterface::SliceInfo& transfer_slice =
         individual_slices[i];
     TF_ASSIGN_OR_RETURN(
-        xla::HostMemoryAllocator::OwnedPtr host_buffer,
-        PrepareIndividualHostBuffer(common_pjrt_client, host_memory_allocator,
-                                    pjrt_device, memory_space,
-                                    transfer_slice.size, entry));
-    TF_ASSIGN_OR_RETURN(
-        xla::PjRtDeviceEventRef copy_event,
-        device_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
-            host_buffer.get(), transfer_slice.offset, transfer_slice.size));
-    copy_event.AndThen([host_buffer = std::move(host_buffer)]() {});
-
-    TF_ASSIGN_OR_RETURN(
         xla::PjRtRawBufferRef sliced_buffer,
         device_raw_buffer->Slice(transfer_slice.offset, transfer_slice.size));
+    TF_ASSIGN_OR_RETURN(
+        xla::PjRtDeviceEventRef copy_event,
+        common_pjrt_client->LinearizeHostBufferInto(
+            entry.source_buffer.base(), entry.on_device_shape.element_type(),
+            entry.on_device_shape.dimensions(),
+            absl::MakeConstSpan(entry.byte_strides),
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            [source_buffer = entry.source_buffer]() {}, entry.on_device_shape,
+            sliced_buffer));
     TF_ASSIGN_OR_RETURN(
         std::unique_ptr<xla::PjRtBuffer> buffer,
         common_pjrt_client->DefineBuffer(
@@ -517,8 +499,8 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
     batch.entries.push_back(DeviceArenaEntry{
         .on_device_shape = std::move(on_device_shape),
         .on_device_bytes = on_device_bytes,
-        .data = inputs[i].base(),
         .byte_strides = std::move(byte_strides),
+        .source_buffer = inputs[i],
     });
     batch.input_indices.push_back(i);
   }

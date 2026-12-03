@@ -1240,6 +1240,7 @@ cc_library(
         "@tsl//tsl/platform:tstring",
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/pjrt:common_pjrt_client",
+        "@xla//xla/pjrt:host_memory_allocator",
         "@xla//xla/pjrt:pjrt_compiler",
         "@xla//xla/pjrt:raw_pjrt_client",
         "@xla//xla/python/ifrt",

@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -32,6 +34,7 @@
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/pjrt/common_pjrt_client.h"  // from @xla
+#include "xla/pjrt/host_memory_allocator.h"  // from @xla
 #include "xla/pjrt/pjrt_compiler.h"  // from @xla
 #include "xla/pjrt/raw_pjrt_client.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
@@ -46,6 +49,7 @@
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
+#include "xla/python/pjrt_ifrt/pjrt_device.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
@@ -345,6 +349,94 @@ TEST_F(ArenaH2DTransferExecutorTest, LargeTensorsIndividualSingleDevice) {
             .Await());
     EXPECT_THAT(out, HostBufferEq(inputs[i]));
   }
+}
+
+TEST_F(ArenaH2DTransferExecutorTest,
+       ZeroCopyLargeTensorIndividualSingleDevice) {
+  xla::ifrt::PjRtCompatibleClient* pjrt_client =
+      xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleClient>(
+          client_.get());
+  ASSERT_NE(pjrt_client, nullptr);
+  xla::CommonPjRtClient* common_client =
+      dynamic_cast<xla::CommonPjRtClient*>(pjrt_client->pjrt_client());
+  ASSERT_NE(common_client, nullptr);
+  xla::HostMemoryAllocator* host_allocator =
+      common_client->GetHostMemoryAllocator();
+  ASSERT_NE(host_allocator, nullptr);
+
+  xla::ifrt::Device* device = device_list_->devices()[0];
+  xla::ifrt::PjRtCompatibleDevice* pjrt_device =
+      xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleDevice>(device);
+  ASSERT_NE(pjrt_device, nullptr);
+  xla::HostMemoryAllocator::AllocateOptions alloc_options = {
+      .numa_node = common_client->raw_client()->GetNumaNode(
+          pjrt_device->pjrt_device()->local_device_id()),
+      .local_device_id = pjrt_device->pjrt_device()->local_device_id(),
+  };
+
+  auto make_pinned_float_buffer = [&](int64_t num_elements, float start) {
+    const size_t byte_size = static_cast<size_t>(num_elements) * sizeof(float);
+    xla::HostMemoryAllocator::OwnedPtr pinned =
+        host_allocator->Allocate(byte_size, alloc_options);
+    std::shared_ptr<void> owner(std::move(pinned));
+    float* data = static_cast<float*>(owner.get());
+    for (int64_t i = 0; i < num_elements; ++i) {
+      data[i] = start + static_cast<float>(i);
+    }
+    return HostBuffer(owner.get(), xla::ifrt::DType(xla::ifrt::DType::kF32),
+                      xla::ifrt::Shape({num_elements}),
+                      /*byte_strides=*/std::nullopt, owner);
+  };
+
+  ArenaH2DTransferExecutor::Options options;
+  options.individual_transfer_threshold_in_bytes = 512;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+  xla::ifrt::ShardingRef sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device, xla::ifrt::MemoryKind());
+
+  // Mix two coalesced small tensors (<= 512B) with a DMA-mapped large tensor
+  // (2048B > 512B).
+  HostBuffer small0 = AsHostBuffer<float>({1.0f, 2.0f}, xla::ifrt::Shape({2}));
+  HostBuffer pinned_large = make_pinned_float_buffer(512, 10.0f);
+  HostBuffer small1 = AsHostBuffer<float>({3.0f, 4.0f}, xla::ifrt::Shape({2}));
+
+  std::vector<HostBuffer> inputs = {small0, pinned_large, small1};
+  std::vector<xla::ifrt::ShardingRef> shardings(inputs.size(), sharding);
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        HostBuffer out,
+        sharding_internal::MakeHostBufferFromArray(
+            *client_, *results[i], shardings[i], device_list_, *thread_pool_)
+            .Await());
+    EXPECT_THAT(out, HostBufferEq(inputs[i]));
+  }
+
+  // Also test a 16-float DMA-mapped 1D tensor with coalescing disabled so it
+  // exercises zero-copy when on_device_bytes (512B tiled on TPU) exceeds the
+  // host byte size (64B).
+  ArenaH2DTransferExecutor::Options no_coalesce_options;
+  no_coalesce_options.individual_transfer_threshold_in_bytes = 1;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> no_coalesce_executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       no_coalesce_options));
+  HostBuffer pinned_short = make_pinned_float_buffer(16, 100.0f);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla::ifrt::ArrayRef> short_results,
+      no_coalesce_executor->ExecuteTransfer({pinned_short}, {sharding}));
+  ASSERT_EQ(short_results.size(), 1);
+  TF_ASSERT_OK_AND_ASSIGN(
+      HostBuffer short_out,
+      sharding_internal::MakeHostBufferFromArray(
+          *client_, *short_results[0], sharding, device_list_, *thread_pool_)
+          .Await());
+  EXPECT_THAT(short_out, HostBufferEq(pinned_short));
 }
 
 TEST_F(ArenaH2DTransferExecutorTest, MixedSmallAndLargeTensorsSingleDevice) {
