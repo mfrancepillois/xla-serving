@@ -72,8 +72,8 @@ constexpr int64_t AlignUp(int64_t value, size_t alignment) {
   return (value + align - 1) & ~(align - 1);
 }
 
-// Per-tensor input to `TransferDeviceArena`, pairing the host source view with
-// its resolved on-device shape and byte size.
+// Per-tensor input to `TransferEntriesToDevice`, pairing the host source view
+// with its resolved on-device shape and byte size.
 struct DeviceArenaEntry {
   // Canonical on-device shape with memory-space default layout populated.
   xla::Shape on_device_shape;
@@ -105,7 +105,7 @@ bool IsArenaEligibleInput(const HostBuffer& input,
   }
 
   // Zero-element tensors have 0 on-device bytes and require no H2D DMA;
-  // AllocateHostArena also requires size > 0.
+  // AllocateHostBuffer also requires size > 0.
   if (input.shape().num_elements() == 0) {
     return false;
   }
@@ -147,100 +147,168 @@ absl::StatusOr<xla::ifrt::ShardingRef> ResolveSingleDeviceHloSharding(
   return xla::ifrt::SingleDeviceSharding::Create(target_device, memory_kind);
 }
 
-// Allocates a host staging arena of `size` bytes (`size > 0`) using
-// `host_allocator`. Returns `std::shared_ptr<void>` so multiple in-flight async
-// H2D transfer callbacks can share ownership of the arena, preserving
-// `HostMemoryAllocator::Deleter` in the control block so the arena is freed via
-// the backend allocator once the last transfer completes.
-absl::StatusOr<std::shared_ptr<void>> AllocateHostArena(
+// Allocates a host buffer of `size` bytes (`size > 0`) for `pjrt_device` using
+// `host_allocator`.
+absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> AllocateHostBuffer(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
     xla::HostMemoryAllocator* absl_nonnull host_allocator,
     xla::PjRtDevice* absl_nonnull pjrt_device, size_t size) {
-  // TODO: Route host arena allocations through
-  // CommonPjRtClient::linearize_throttler()->AllocateStagingDest (as
-  // AllocateLinearizeDest does) so the arena path shares the same in-flight
-  // staging backpressure instead of bypassing it.
+  // TODO: Share in-flight host memory backpressure with the
+  // default H2D path when the client has one (see
+  // CommonPjRtClient::AllocateLinearizeDest), instead of always allocating
+  // directly from the host allocator.
   const xla::HostMemoryAllocator::AllocateOptions alloc_options = {
       .numa_node = common_pjrt_client->raw_client()->GetNumaNode(
           pjrt_device->local_device_id()),
       .local_device_id = pjrt_device->local_device_id(),
   };
-  xla::HostMemoryAllocator::OwnedPtr staging_buffer =
+  xla::HostMemoryAllocator::OwnedPtr host_buffer =
       host_allocator->Allocate(size, alloc_options);
-  if (staging_buffer == nullptr) {
-    // A large contiguous arena can fail if the pinned host pool is exhausted or
-    // fragmented; fail fast with a clear error rather than chunking or falling
-    // back to per-tensor transfers unless host fragmentation occurs in
-    // practice.
-    return absl::ResourceExhaustedError(absl::StrCat(
-        "Failed to allocate a ", size,
-        "-byte pinned host staging arena for host-to-device transfer."));
+  if (host_buffer == nullptr) {
+    // A large contiguous allocation can fail if the host allocator pool is
+    // exhausted or fragmented; fail fast with a clear error rather than
+    // chunking or falling back unless host fragmentation occurs in practice.
+    return absl::ResourceExhaustedError(
+        absl::StrCat("Failed to allocate a ", size,
+                     "-byte host buffer for host-to-device transfer."));
   }
-  return std::shared_ptr<void>(std::move(staging_buffer));
+  return host_buffer;
 }
 
-// Allocates a single device arena and host staging arena on `pjrt_device`,
-// linearizes `entries`, issues async H2D transfers, and returns the resulting
-// `PjRtBuffer`s in `entries` order.
+// Allocates and linearizes the host source buffer for transferring a single
+// `entry` into a `slice_size`-byte device-arena slice on `pjrt_device`.
+absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> PrepareIndividualHostBuffer(
+    xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
+    xla::HostMemoryAllocator* absl_nonnull host_allocator,
+    xla::PjRtDevice* absl_nonnull pjrt_device,
+    xla::PjRtMemorySpace* absl_nonnull memory_space, int64_t slice_size,
+    const DeviceArenaEntry& entry) {
+  TF_ASSIGN_OR_RETURN(xla::HostMemoryAllocator::OwnedPtr host_buffer,
+                      AllocateHostBuffer(common_pjrt_client, host_allocator,
+                                         pjrt_device, slice_size));
+  TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
+      absl::MakeSpan(host_buffer.get(), slice_size), entry.data,
+      entry.byte_strides, entry.on_device_shape,
+      /*dynamic_sizes=*/{}, memory_space));
+  return host_buffer;
+}
+
+// Allocates a single device arena on `pjrt_device`, coalesces entries up to
+// `individual_transfer_threshold_in_bytes` through a shared host arena into a
+// single H2D transfer, transfers larger entries individually into their aligned
+// slices, and returns the resulting `PjRtBuffer`s in `entries` order.
 absl::StatusOr<std::vector<std::shared_ptr<xla::PjRtBuffer>>>
-TransferDeviceArena(
+TransferEntriesToDevice(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
     xla::HostMemoryAllocator* absl_nonnull host_memory_allocator,
-    size_t arena_alignment, xla::PjRtDevice* absl_nonnull pjrt_device,
+    size_t arena_alignment, int64_t individual_transfer_threshold_in_bytes,
+    xla::PjRtDevice* absl_nonnull pjrt_device,
     std::vector<DeviceArenaEntry> entries) {
   TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
                       pjrt_device->default_memory_space());
 
-  // TODO: Coalesce small tensors into a single contiguous H2D
-  // transfer + MultiSlice.
-  std::vector<xla::PjRtRawBufferInterface::SliceInfo> transfer_slices(
-      entries.size());
-  int64_t total_arena_size_in_bytes = 0;
-  for (size_t idx = 0; idx < entries.size(); ++idx) {
-    total_arena_size_in_bytes =
-        AlignUp(total_arena_size_in_bytes, arena_alignment);
-    transfer_slices[idx] = {
-        .offset = total_arena_size_in_bytes,
-        .size = entries[idx].on_device_bytes,
-    };
-    total_arena_size_in_bytes += entries[idx].on_device_bytes;
+  std::vector<size_t> coalesced_indices;
+  std::vector<size_t> individual_indices;
+  coalesced_indices.reserve(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].on_device_bytes > individual_transfer_threshold_in_bytes) {
+      individual_indices.push_back(i);
+    } else {
+      coalesced_indices.push_back(i);
+    }
   }
 
+  // Pre-compute aligned device-arena slices with coalesced entries first so
+  // they form a single contiguous region starting at offset 0 (matching their
+  // host-arena offsets 1:1), followed by individual entries.
+  std::vector<xla::PjRtRawBufferInterface::SliceInfo> coalesced_slices;
+  coalesced_slices.reserve(coalesced_indices.size());
+  int64_t total_arena_size_in_bytes = 0;
+  for (size_t entry_idx : coalesced_indices) {
+    total_arena_size_in_bytes =
+        AlignUp(total_arena_size_in_bytes, arena_alignment);
+    coalesced_slices.push_back({
+        .offset = total_arena_size_in_bytes,
+        .size = entries[entry_idx].on_device_bytes,
+    });
+    total_arena_size_in_bytes += entries[entry_idx].on_device_bytes;
+  }
+  const int64_t coalesced_batch_size = total_arena_size_in_bytes;
+
+  std::vector<xla::PjRtRawBufferInterface::SliceInfo> individual_slices;
+  individual_slices.reserve(individual_indices.size());
+  for (size_t entry_idx : individual_indices) {
+    total_arena_size_in_bytes =
+        AlignUp(total_arena_size_in_bytes, arena_alignment);
+    individual_slices.push_back({
+        .offset = total_arena_size_in_bytes,
+        .size = entries[entry_idx].on_device_bytes,
+    });
+    total_arena_size_in_bytes += entries[entry_idx].on_device_bytes;
+  }
+
+  // Allocate a single raw buffer on the device as the destination arena.
   TF_ASSIGN_OR_RETURN(xla::PjRtRawBufferRef device_raw_buffer,
                       common_pjrt_client->AllocateRawBuffer(
                           memory_space, total_arena_size_in_bytes,
                           /*retry_on_oom=*/true,
                           /*allocate_after=*/{}));
 
-  TF_ASSIGN_OR_RETURN(
-      std::shared_ptr<void> host_arena_shared,
-      AllocateHostArena(common_pjrt_client, host_memory_allocator, pjrt_device,
-                        total_arena_size_in_bytes));
+  std::vector<std::shared_ptr<xla::PjRtBuffer>> result(entries.size());
+  // 1. Coalesce entries at `coalesced_indices` through a shared host arena into
+  // a single H2D transfer + MultiSlice.
+  if (!coalesced_indices.empty()) {
+    TF_ASSIGN_OR_RETURN(
+        xla::HostMemoryAllocator::OwnedPtr host_arena,
+        AllocateHostBuffer(common_pjrt_client, host_memory_allocator,
+                           pjrt_device, coalesced_batch_size));
+    for (size_t i = 0; i < coalesced_indices.size(); ++i) {
+      const DeviceArenaEntry& entry = entries[coalesced_indices[i]];
+      const xla::PjRtRawBufferInterface::SliceInfo& slice = coalesced_slices[i];
+      uint8_t* arena_destination = host_arena.get() + slice.offset;
+      TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
+          absl::MakeSpan(arena_destination, slice.size), entry.data,
+          entry.byte_strides, entry.on_device_shape,
+          /*dynamic_sizes=*/{}, memory_space));
+    }
 
-  for (size_t idx = 0; idx < entries.size(); ++idx) {
-    const DeviceArenaEntry& entry = entries[idx];
-    const xla::PjRtRawBufferInterface::SliceInfo& slice = transfer_slices[idx];
-    uint8_t* arena_destination =
-        static_cast<uint8_t*>(host_arena_shared.get()) + slice.offset;
-    TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
-        absl::MakeSpan(arena_destination, slice.size), entry.data,
-        entry.byte_strides, entry.on_device_shape,
-        /*dynamic_sizes=*/{}, memory_space));
+    TF_ASSIGN_OR_RETURN(
+        xla::PjRtDeviceEventRef copy_to_device_event,
+        device_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
+            host_arena.get(), /*offset=*/0, coalesced_batch_size));
+    copy_to_device_event.AndThen([host_arena = std::move(host_arena)]() {});
+
+    TF_ASSIGN_OR_RETURN(std::vector<xla::PjRtRawBufferRef> raw_buffers,
+                        device_raw_buffer->MultiSlice(coalesced_slices));
+
+    for (size_t i = 0; i < coalesced_indices.size(); ++i) {
+      const size_t entry_idx = coalesced_indices[i];
+      TF_ASSIGN_OR_RETURN(
+          std::unique_ptr<xla::PjRtBuffer> buffer,
+          common_pjrt_client->DefineBuffer(
+              std::move(entries[entry_idx].on_device_shape), memory_space,
+              std::move(raw_buffers[i]), {copy_to_device_event}));
+      result[entry_idx] = std::shared_ptr<xla::PjRtBuffer>(std::move(buffer));
+    }
   }
 
-  std::vector<std::shared_ptr<xla::PjRtBuffer>> buffers(entries.size());
-  for (size_t idx = 0; idx < entries.size(); ++idx) {
-    DeviceArenaEntry& entry = entries[idx];
+  // 2. Prepare and transfer entries at `individual_indices` individually into
+  // their slices of `device_raw_buffer`.
+  for (size_t i = 0; i < individual_indices.size(); ++i) {
+    const size_t entry_idx = individual_indices[i];
+    DeviceArenaEntry& entry = entries[entry_idx];
     const xla::PjRtRawBufferInterface::SliceInfo& transfer_slice =
-        transfer_slices[idx];
-    const uint8_t* arena_destination =
-        static_cast<const uint8_t*>(host_arena_shared.get()) +
-        transfer_slice.offset;
+        individual_slices[i];
+    TF_ASSIGN_OR_RETURN(
+        xla::HostMemoryAllocator::OwnedPtr host_buffer,
+        PrepareIndividualHostBuffer(common_pjrt_client, host_memory_allocator,
+                                    pjrt_device, memory_space,
+                                    transfer_slice.size, entry));
     TF_ASSIGN_OR_RETURN(
         xla::PjRtDeviceEventRef copy_event,
         device_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
-            arena_destination, transfer_slice.offset, transfer_slice.size));
-    copy_event.AndThen([host_arena_shared]() {});
+            host_buffer.get(), transfer_slice.offset, transfer_slice.size));
+    copy_event.AndThen([host_buffer = std::move(host_buffer)]() {});
 
     TF_ASSIGN_OR_RETURN(
         xla::PjRtRawBufferRef sliced_buffer,
@@ -250,16 +318,17 @@ TransferDeviceArena(
         common_pjrt_client->DefineBuffer(
             std::move(entry.on_device_shape), memory_space,
             std::move(sliced_buffer), {std::move(copy_event)}));
-    buffers[idx] = std::shared_ptr<xla::PjRtBuffer>(std::move(buffer));
+    result[entry_idx] = std::shared_ptr<xla::PjRtBuffer>(std::move(buffer));
   }
-  return buffers;
+  return result;
 }
 
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<H2DTransferExecutor>>
 ArenaH2DTransferExecutor::Create(xla::ifrt::Client* client,
-                                 tsl::thread::ThreadPool* thread_pool) {
+                                 tsl::thread::ThreadPool* thread_pool,
+                                 Options options) {
   if (client == nullptr) {
     return absl::InvalidArgumentError(
         "ArenaH2DTransferExecutor requires a non-null client.");
@@ -267,6 +336,11 @@ ArenaH2DTransferExecutor::Create(xla::ifrt::Client* client,
   if (thread_pool == nullptr) {
     return absl::InvalidArgumentError(
         "ArenaH2DTransferExecutor requires a non-null thread_pool.");
+  }
+  if (options.individual_transfer_threshold_in_bytes <= 0) {
+    return absl::InvalidArgumentError(
+        "ArenaH2DTransferExecutor requires "
+        "individual_transfer_threshold_in_bytes > 0.");
   }
   if (client->platform_id() == xla::CpuId()) {
     return absl::UnimplementedError(
@@ -309,19 +383,21 @@ ArenaH2DTransferExecutor::Create(xla::ifrt::Client* client,
   }
   return absl::WrapUnique(new ArenaH2DTransferExecutor(
       pjrt_compatible_client, common_pjrt_client, host_memory_allocator,
-      arena_alignment, thread_pool));
+      arena_alignment, thread_pool, std::move(options)));
 }
 
 ArenaH2DTransferExecutor::ArenaH2DTransferExecutor(
     xla::ifrt::PjRtCompatibleClient* absl_nonnull client,
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
     xla::HostMemoryAllocator* absl_nonnull host_memory_allocator,
-    size_t arena_alignment, tsl::thread::ThreadPool* absl_nonnull thread_pool)
+    size_t arena_alignment, tsl::thread::ThreadPool* absl_nonnull thread_pool,
+    Options options)
     : client_(client),
       common_pjrt_client_(common_pjrt_client),
       host_memory_allocator_(host_memory_allocator),
       arena_alignment_(arena_alignment),
-      thread_pool_(thread_pool) {}
+      thread_pool_(thread_pool),
+      options_(std::move(options)) {}
 
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 ArenaH2DTransferExecutor::ExecuteTransfer(
@@ -452,9 +528,10 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
   for (auto& [pjrt_device, batch] : batches_by_device) {
     TF_ASSIGN_OR_RETURN(
         std::vector<std::shared_ptr<xla::PjRtBuffer>> device_buffers,
-        TransferDeviceArena(common_pjrt_client_, host_memory_allocator_,
-                            arena_alignment_, pjrt_device,
-                            std::move(batch.entries)));
+        TransferEntriesToDevice(
+            common_pjrt_client_, host_memory_allocator_, arena_alignment_,
+            options_.individual_transfer_threshold_in_bytes, pjrt_device,
+            std::move(batch.entries)));
     for (size_t b = 0; b < device_buffers.size(); ++b) {
       arena_buffers[batch.input_indices[b]] = std::move(device_buffers[b]);
     }
@@ -493,7 +570,7 @@ absl::StatusOr<std::unique_ptr<H2DTransferExecutor>>
 ArenaH2DTransferExecutorFactory::Create(
     xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
     tsl::thread::ThreadPool* thread_pool) {
-  return ArenaH2DTransferExecutor::Create(client, thread_pool);
+  return ArenaH2DTransferExecutor::Create(client, thread_pool, options_);
 }
 
 }  // namespace xla_serving

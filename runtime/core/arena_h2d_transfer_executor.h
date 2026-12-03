@@ -16,7 +16,10 @@
 #define XLA_SERVING_RUNTIME_CORE_ARENA_H2D_TRANSFER_EXECUTOR_H_
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @abseil-cpp
@@ -38,16 +41,28 @@ namespace xla_serving {
 // Executor that performs explicit arena-based host-to-device transfers using
 // OpenXLA's CommonPjRtClient and PjRtRawBuffer APIs across TPU and GPU.
 //
-// Per target device, allocates a single device arena and a single host staging
-// arena, linearizes eligible inputs into the host arena, and transfers them
-// into aligned slices of the device arena.
+// Per target device, allocates a single device arena, coalesces eligible
+// tensors through a host arena into a single H2D transfer by default, and
+// transfers tensors above a configured byte threshold individually into
+// aligned slices of the device arena.
 class ArenaH2DTransferExecutor : public H2DTransferExecutor {
  public:
+  struct Options {
+    // On-device size cutoff (in bytes) above which tensors are transferred
+    // individually into their slices of the device arena rather than coalesced
+    // through the shared host arena. Must be > 0. Defaults to
+    // `std::numeric_limits<int64_t>::max()` (coalescing all eligible tensors),
+    // as the optimal cutoff depends on backend and workload benchmarks.
+    int64_t individual_transfer_threshold_in_bytes =
+        std::numeric_limits<int64_t>::max();
+  };
+
   // Creates an ArenaH2DTransferExecutor if `client` supports arena-based
-  // transfers, or returns a non-OK status if `client` or `thread_pool` is
-  // invalid or `client` is unsupported (e.g. CPU).
+  // transfers, or returns a non-OK status if `client`, `thread_pool`, or
+  // `options` is invalid or `client` is unsupported (e.g. CPU).
   static absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
-      xla::ifrt::Client* client, tsl::thread::ThreadPool* thread_pool);
+      xla::ifrt::Client* client, tsl::thread::ThreadPool* thread_pool,
+      Options options);
 
   ~ArenaH2DTransferExecutor() override = default;
 
@@ -61,7 +76,7 @@ class ArenaH2DTransferExecutor : public H2DTransferExecutor {
       xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
       xla::HostMemoryAllocator* absl_nonnull host_memory_allocator,
       size_t arena_alignment,
-      tsl::thread::ThreadPool* absl_nonnull thread_pool);
+      tsl::thread::ThreadPool* absl_nonnull thread_pool, Options options);
 
   // IFRT client used for device lookup, array assembly, and fallback
   // transfers. Not owned.
@@ -69,22 +84,29 @@ class ArenaH2DTransferExecutor : public H2DTransferExecutor {
   // Underlying PJRT client, cached to avoid repeated dynamic casts during
   // arena allocation and tensor linearization. Not owned.
   xla::CommonPjRtClient* absl_nonnull common_pjrt_client_;
-  // Allocator for pinned host staging arenas. Not owned.
+  // Allocator for host arenas and per-tensor host buffers. Not owned.
   xla::HostMemoryAllocator* absl_nonnull host_memory_allocator_;
   // Required byte alignment for slice offsets within a device arena.
   const size_t arena_alignment_;
   // Thread pool used for fallback transfers. Not owned.
   tsl::thread::ThreadPool* absl_nonnull thread_pool_;
+  Options options_;
 };
 
 class ArenaH2DTransferExecutorFactory : public H2DTransferExecutorFactory {
  public:
-  ArenaH2DTransferExecutorFactory() = default;
+  explicit ArenaH2DTransferExecutorFactory(
+      ArenaH2DTransferExecutor::Options options = {})
+      : options_(std::move(options)) {}
+
   ~ArenaH2DTransferExecutorFactory() override = default;
 
   absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
       xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
       tsl::thread::ThreadPool* thread_pool) override;
+
+ private:
+  ArenaH2DTransferExecutor::Options options_;
 };
 
 }  // namespace xla_serving
