@@ -14,6 +14,7 @@
 
 #include "runtime/serving/gcp/server/orbax_callback_grpc_server.h"  // from @xla_serving
 
+#include <chrono>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -473,7 +474,9 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
 #endif
 
   xla_serving::RunOptions run_options;
-  run_options.deadline = absl::FromChrono(context->deadline());
+  if (context->deadline() != std::chrono::system_clock::time_point::max()) {
+    run_options.deadline = absl::FromChrono(context->deadline());
+  }
 
   tsl::Future<absl::flat_hash_map<std::string, xla_serving::Value>> future =
       model_entry->interpreter->RunAsyncWithMapReturn(

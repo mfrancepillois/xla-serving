@@ -15,7 +15,9 @@
 #include "runtime/tensorflow/kernel/tf_saved_model_function_runner_op.h"  // from @xla_serving
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -253,13 +255,17 @@ absl::Status TfSavedModelFunctionRunnerOp::RunInternal(
     }
   }
 
+  std::optional<std::chrono::system_clock::time_point> deadline;
+  if (context.run_context.cancellation_context.deadline !=
+      absl::InfiniteFuture()) {
+    deadline =
+        absl::ToChronoTime(context.run_context.cancellation_context.deadline);
+  }
   TF_ASSIGN_OR_RETURN(
       std::vector<tensorflow::Tensor> outputs,
       tf_saved_model_runner_->Execute(
-          {.deadline = absl::ToChronoTime(
-               context.run_context.cancellation_context.deadline)},
-          function_name_, named_inputs, sorted_output_names_,
-          output_original_indices_));
+          {.deadline = deadline}, function_name_, named_inputs,
+          sorted_output_names_, output_original_indices_));
 
   std::vector<Value> output_values;
 
