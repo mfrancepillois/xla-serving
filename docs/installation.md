@@ -101,12 +101,22 @@ TensorFlow support. Use `-with-tf` only when your exported bundle includes a
 
 Available tags:
 
-- `latest` — most recent release
+- `latest` — rolling release of the verified serving image (updated for base-image security patches and runtime updates, independently of Python wheel versions)
 - `nightly` — built nightly from `main`
 
 ```bash
 docker pull us-docker.pkg.dev/xla-serving-engine/xla-serving/cpu-jax-only:latest
 ```
+
+For production deployments, pin an immutable `@sha256` digest rather than
+pulling the mutable `:latest` tag so restarts and rollbacks stay deterministic:
+
+```bash
+docker pull us-docker.pkg.dev/xla-serving-engine/xla-serving/cpu-jax-only@sha256:<digest>
+```
+
+Superseded `:latest` digests remain pullable (marked with an
+`update-available-<sha256>` tag) until unused for 90 days.
 
 The container entrypoint is the server binary (`xla_serving_main_*`), so all
 arguments after the image name are passed directly as server flags. See

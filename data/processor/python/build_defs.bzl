@@ -1,6 +1,6 @@
 """Build definitions for transform registry pybind."""
 
-load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("@rules_python//python:py_library.bzl", "py_library")
 load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
 
 def transform_pybind_library(name, srcs = [], hdrs = [], deps = [], use_pytype = True, generate_wrappers = False, **kwargs):

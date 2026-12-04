@@ -60,6 +60,10 @@ case "${XSE_DOCKER_VARIANT}" in
     DOCKER_TARGET="//runtime/serving/gcp/server:xla_serving_pusher_tpu"
     VARIANT_BAZEL_FLAGS=(-c opt)
     ;;
+  tpu-jax-with-tf)
+    DOCKER_TARGET="//runtime/serving/gcp/server:xla_serving_pusher_tpu"
+    VARIANT_BAZEL_FLAGS=(-c opt --define ENABLE_TF=1)
+    ;;
   *)
     echo "ERROR: Unsupported XSE_DOCKER_VARIANT: ${XSE_DOCKER_VARIANT}" >&2
     exit 1

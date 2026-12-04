@@ -1,7 +1,7 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
-load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("@xla_serving//runtime/data_loader/testdata:gen_checkpoint.bzl", "gen_checkpoint")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 
 package(default_visibility = [
     "@xla_serving//:__subpackages__",

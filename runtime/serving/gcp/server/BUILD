@@ -249,17 +249,19 @@ XLA_SERVING_CALLBACK_GRPC_SERVER_JAX_DEPS = [
     "@xla_serving//protos/grpc:model_server_config_cc_proto",
 ]
 
+XLA_SERVING_CALLBACK_GRPC_SERVER_TF_DEPS = [
+    "@xla_serving//runtime/tensorflow:interpreter_tensorflow_support",  # buildcleaner: keep
+    "@xla_serving//runtime/tensorflow:tf_compatible_interpreter_create_options",
+    "@xla_serving//runtime/tensorflow/utils:tf_to_host_buffer",
+    "@org_tensorflow//tensorflow/core/framework:tensor",
+    "@org_tensorflow//tensorflow/core/tfrt/runtime",
+    "@org_tensorflow//tensorflow/core/tfrt/runtime:work_queue_interface",
+    "@org_tensorflow//tensorflow/core/tfrt/saved_model:saved_model_cpu",
+    "@tf_runtime//:hostcontext",
+]
+
 XLA_SERVING_CALLBACK_GRPC_SERVER_COMMON_DEPS = XLA_SERVING_CALLBACK_GRPC_SERVER_JAX_DEPS + select({
-    ":enable_tf": [
-        "@xla_serving//runtime/tensorflow:interpreter_tensorflow_support",  # buildcleaner: keep
-        "@xla_serving//runtime/tensorflow:tf_compatible_interpreter_create_options",
-        "@xla_serving//runtime/tensorflow/utils:tf_to_host_buffer",
-        "@org_tensorflow//tensorflow/core/framework:tensor",
-        "@org_tensorflow//tensorflow/core/tfrt/runtime",
-        "@org_tensorflow//tensorflow/core/tfrt/runtime:work_queue_interface",
-        "@org_tensorflow//tensorflow/core/tfrt/saved_model:saved_model_cpu",
-        "@tf_runtime//:hostcontext",
-    ],
+    ":enable_tf": XLA_SERVING_CALLBACK_GRPC_SERVER_TF_DEPS,
     "//conditions:default": [
         "@xla_serving//runtime/interpreter:interpreter_create_options",
     ],

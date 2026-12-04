@@ -1190,7 +1190,6 @@ cc_library(
         ":sharding_utils",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/memory",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",

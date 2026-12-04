@@ -24,13 +24,30 @@ on:
   workflow_dispatch:
     inputs:
       gcs_wheel_dir:
-        description: "GCS folder with staged wheels (e.g. gs://xla-serving-release-artifacts/0.1.0/rc0/release/)"
-        required: true
+        description: "GCS folder with staged wheels (e.g. gs://xla-serving-release-artifacts/0.1.0/rc0/release/); omitted when wheel_source is 'pypi'"
+        required: false
+        default: ""
         type: string
+      wheel_source:
+        description: "Source for xla-saved-model wheels ('gcs' for staged wheels, 'pypi' for backward-compat serving tests)"
+        required: false
+        default: "gcs"
+        type: choice
+        options:
+          - gcs
+          - pypi
       gcs_docker_dir:
         description: "GCS folder with consolidated IMAGE_DIGESTS.json and IMAGE_DIGESTS.sha256"
         required: true
         type: string
+      image_registry:
+        description: "Registry hosting the digests in IMAGE_DIGESTS.json ('staging' or 'prod')"
+        required: false
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - prod
       source_sha:
         description: "Commit SHA the staged artifacts were built from (defaults to dispatched ref)"
         required: false
@@ -46,7 +63,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.request_id }}-${{ inputs.gcs_wheel_dir }}
+  group: ${{ github.workflow }}-${{ inputs.request_id }}-${{ inputs.gcs_wheel_dir || inputs.gcs_docker_dir }}
   cancel-in-progress: false
 
 defaults:
@@ -56,12 +73,14 @@ defaults:
 env:
   CLOUDSDK_AUTH_DISABLE_CREDENTIALS: "1"
   STAGING_DOCKER_REGISTRY: "us-docker.pkg.dev/ml-oss-artifacts-published/xla-serving-staging-container"
+  PROD_DOCKER_REGISTRY: "us-docker.pkg.dev/xla-serving-engine/xla-serving"
   CRANE_VERSION: "v0.18.0"
   CRANE_SHA256: "cdf4d426d965d9a8ba613d7ebf3addf93101aa2e853a3f08fbfdaed2823918f3"
 
 jobs:
   bazel-tests:
     name: "Bazel runtime & data test suite"
+    if: ${{ !((inputs.wheel_source || 'gcs') == 'pypi' && (inputs.image_registry || 'staging') == 'prod') }}
     runs-on: linux-x86-n4-32
     timeout-minutes: 240
     permissions:
@@ -110,6 +129,7 @@ jobs:
 
   wheel-tests:
     name: "Wheel install & pytest suite (Python ${{ matrix.python_version }})"
+    if: ${{ (inputs.wheel_source || 'gcs') != 'pypi' }}
     runs-on: linux-x86-n4-16
     timeout-minutes: 120
     permissions:
@@ -274,7 +294,7 @@ jobs:
           pytest -v -s -n auto xla_saved_model/_src/llm/
 
   verify-docker-images:
-    name: "Verify all 7 staged OCI images"
+    name: "Verify all 7 OCI images"
     runs-on: linux-x86-n4-16
     timeout-minutes: 45
     permissions:
@@ -283,6 +303,7 @@ jobs:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     env:
       GCS_DOCKER_DIR: ${{ inputs.gcs_docker_dir }}
+      IMAGE_REGISTRY: ${{ inputs.image_registry || 'staging' }}
 
     steps:
       - name: Install SHA256-Verified Crane
@@ -298,9 +319,17 @@ jobs:
           chmod +x "${HOME}/.local/bin/crane"
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
-      - name: Download IMAGE_DIGESTS and Verify All 7 Staged OCI Images
+      - name: Download IMAGE_DIGESTS and Verify All 7 OCI Images
         run: |
           set -euo pipefail
+          case "${IMAGE_REGISTRY}" in
+            staging) docker_registry="${STAGING_DOCKER_REGISTRY}" ;;
+            prod) docker_registry="${PROD_DOCKER_REGISTRY}" ;;
+            *)
+              echo "::error::Unexpected image_registry: ${IMAGE_REGISTRY}" >&2
+              exit 1
+              ;;
+          esac
           uri="${GCS_DOCKER_DIR%/}"
           if [[ ! "${uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
             echo "::error::Unexpected gcs_docker_dir: ${GCS_DOCKER_DIR}" >&2
@@ -335,7 +364,7 @@ jobs:
               echo "::error::Invalid digest '${digest}' for ${variant}" >&2
               exit 1
             fi
-            image="${STAGING_DOCKER_REGISTRY}/${variant}@${digest}"
+            image="${docker_registry}/${variant}@${digest}"
             expected_bin="${expected_entrypoints[${variant}]}"
             echo "Verifying ${image} (expected entrypoint: ${expected_bin})..."
 
@@ -359,7 +388,7 @@ jobs:
             fi
             rm -rf "${extract_dir}"
           done
-          echo "Verified all 7 staged OCI serving images."
+          echo "Verified all 7 ${IMAGE_REGISTRY} OCI serving images."
 
   serving-test-cpu:
     name: "End-to-end Serving Test (CPU)"
@@ -371,7 +400,9 @@ jobs:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
+      WHEEL_SOURCE: ${{ inputs.wheel_source || 'gcs' }}
       GCS_DOCKER_DIR: ${{ inputs.gcs_docker_dir }}
+      IMAGE_REGISTRY: ${{ inputs.image_registry || 'staging' }}
       PYTHON_VERSION: "3.12"
 
     steps:
@@ -415,43 +446,65 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Install Staged Wheels and Export NNX Model
+      - name: Install Wheels and Export NNX Model
         run: |
           set -euo pipefail
-          wheel_uri="${GCS_WHEEL_DIR%/}"
-          if [[ ! "${wheel_uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::Unexpected gcs_wheel_dir: ${GCS_WHEEL_DIR}" >&2
-            exit 1
-          fi
           uv venv --python "${PYTHON_VERSION}"
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "${GITHUB_PATH}"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "${GITHUB_ENV}"
           export VIRTUAL_ENV="${GITHUB_WORKSPACE}/.venv"
           export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
-          mkdir -p wheels
-          if [[ "${wheel_uri}" =~ ^gs://xla-serving-release-artifacts/ ]]; then
-            gcloud storage cp "${wheel_uri}/*.whl" "${wheel_uri}/SHA256SUMS" wheels/
-            (cd wheels && sha256sum --check --strict SHA256SUMS)
-            diff -u <(ls -1A -I SHA256SUMS wheels | LC_ALL=C sort) \
-              <(awk '{print $2}' wheels/SHA256SUMS | LC_ALL=C sort)
+          if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
+            uv pip install xla-saved-model
+            python3 -P -c "import xla_saved_model; print('Testing with PyPI xla_saved_model:', xla_saved_model.__version__)"
+          elif [[ "${WHEEL_SOURCE}" == "gcs" ]]; then
+            wheel_uri="${GCS_WHEEL_DIR%/}"
+            if [[ ! "${wheel_uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Unexpected gcs_wheel_dir: ${GCS_WHEEL_DIR}" >&2
+              exit 1
+            fi
+            mkdir -p wheels
+            if [[ "${wheel_uri}" =~ ^gs://xla-serving-release-artifacts/ ]]; then
+              gcloud storage cp "${wheel_uri}/*.whl" "${wheel_uri}/SHA256SUMS" wheels/
+              (cd wheels && sha256sum --check --strict SHA256SUMS)
+              diff -u <(ls -1A -I SHA256SUMS wheels | LC_ALL=C sort) \
+                <(awk '{print $2}' wheels/SHA256SUMS | LC_ALL=C sort)
+            else
+              gcloud storage cp "${wheel_uri}/*.whl" wheels/
+            fi
+            shopt -s nullglob
+            py_tag="cp${PYTHON_VERSION//./}"
+            wheels_to_install=(wheels/*-py3-none-any.whl wheels/*-"${py_tag}"-*.whl)
+            if [[ ${#wheels_to_install[@]} -ne 3 ]]; then
+              echo "::error::Expected 3 wheels for ${py_tag}, found ${#wheels_to_install[@]}" >&2
+              ls -la wheels/
+              exit 1
+            fi
+            uv pip install "${wheels_to_install[@]}"
           else
-            gcloud storage cp "${wheel_uri}/*.whl" wheels/
-          fi
-          shopt -s nullglob
-          py_tag="cp${PYTHON_VERSION//./}"
-          wheels_to_install=(wheels/*-py3-none-any.whl wheels/*-"${py_tag}"-*.whl)
-          if [[ ${#wheels_to_install[@]} -ne 3 ]]; then
-            echo "::error::Expected 3 wheels for ${py_tag}, found ${#wheels_to_install[@]}" >&2
-            ls -la wheels/
+            echo "::error::Unexpected wheel_source: ${WHEEL_SOURCE}" >&2
             exit 1
           fi
-          uv pip install "${wheels_to_install[@]}"
           uv pip install "jax[cpu]" flax grpcio
 
           mkdir -p /tmp/exported_model
           rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
-          cp -r examples /tmp/test_workspace/
+          if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
+            pypi_ver="$(python3 -P -c 'import xla_saved_model; print(xla_saved_model.__version__)')"
+            pypi_tag="v${pypi_ver}"
+            if git fetch --depth=1 origin "refs/tags/${pypi_tag}:refs/tags/${pypi_tag}" 2>/dev/null \
+              && git archive "${pypi_tag}" examples | tar -xf - -C /tmp/test_workspace \
+              && [[ -f /tmp/test_workspace/examples/nnx/run_export.py && -f /tmp/test_workspace/examples/nnx/test_prediction_client.py ]]; then
+              echo "Loaded examples/ from release tag ${pypi_tag}."
+            else
+              echo "Release tag ${pypi_tag} missing or incomplete; falling back to checked-out examples/."
+              rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
+              cp -r examples /tmp/test_workspace/
+            fi
+          else
+            cp -r examples /tmp/test_workspace/
+          fi
           (
             cd /tmp/test_workspace
             python3 -m examples.nnx.run_export --export_path=/tmp/exported_model
@@ -461,13 +514,21 @@ jobs:
       - name: Run End-to-End CPU Prediction Tests (cpu-jax-only & cpu-jax-with-tf)
         run: |
           set -euo pipefail
+          case "${IMAGE_REGISTRY}" in
+            staging) docker_registry="${STAGING_DOCKER_REGISTRY}" ;;
+            prod) docker_registry="${PROD_DOCKER_REGISTRY}" ;;
+            *)
+              echo "::error::Unexpected image_registry: ${IMAGE_REGISTRY}" >&2
+              exit 1
+              ;;
+          esac
           for variant in cpu-jax-only cpu-jax-with-tf; do
             digest="$(jq -er --arg v "${variant}" '.[$v]' docker_digests/IMAGE_DIGESTS.json)"
             if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "::error::Invalid digest '${digest}' for ${variant}" >&2
               exit 1
             fi
-            image="${STAGING_DOCKER_REGISTRY}/${variant}@${digest}"
+            image="${docker_registry}/${variant}@${digest}"
             rm -rf /tmp/xla-serving /tmp/xla-serving.log
             mkdir -p /tmp/xla-serving
             crane export "${image}" - | tar -xf - -C /tmp/xla-serving
@@ -537,7 +598,9 @@ jobs:
       options: --gpus all --shm-size 2g
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
+      WHEEL_SOURCE: ${{ inputs.wheel_source || 'gcs' }}
       GCS_DOCKER_DIR: ${{ inputs.gcs_docker_dir }}
+      IMAGE_REGISTRY: ${{ inputs.image_registry || 'staging' }}
       PYTHON_VERSION: "3.12"
 
     steps:
@@ -561,9 +624,17 @@ jobs:
             ls -la /dev/nvidia* 2>/dev/null || echo "No /dev/nvidia* device nodes found"
           fi
 
-      - name: Install SHA256-Verified Crane and Extract Staged GPU Image
+      - name: Install SHA256-Verified Crane and Extract GPU Image
         run: |
           set -euo pipefail
+          case "${IMAGE_REGISTRY}" in
+            staging) docker_registry="${STAGING_DOCKER_REGISTRY}" ;;
+            prod) docker_registry="${PROD_DOCKER_REGISTRY}" ;;
+            *)
+              echo "::error::Unexpected image_registry: ${IMAGE_REGISTRY}" >&2
+              exit 1
+              ;;
+          esac
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "${tmp_dir}"' EXIT
           curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
@@ -588,7 +659,7 @@ jobs:
             echo "::error::Invalid digest '${digest}' for gpu-jax-cuda12" >&2
             exit 1
           fi
-          image="${STAGING_DOCKER_REGISTRY}/gpu-jax-cuda12@${digest}"
+          image="${docker_registry}/gpu-jax-cuda12@${digest}"
           echo "Extracting ${image}..."
           mkdir -p /tmp/xla-serving
           crane export "${image}" - | tar -xf - -C /tmp/xla-serving
@@ -600,44 +671,66 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Install Staged Wheels and Export NNX Model
+      - name: Install Wheels and Export NNX Model
         run: |
           set -euo pipefail
-          wheel_uri="${GCS_WHEEL_DIR%/}"
-          if [[ ! "${wheel_uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::Unexpected gcs_wheel_dir: ${GCS_WHEEL_DIR}" >&2
-            exit 1
-          fi
           uv venv --python "${PYTHON_VERSION}"
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "${GITHUB_PATH}"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "${GITHUB_ENV}"
           export VIRTUAL_ENV="${GITHUB_WORKSPACE}/.venv"
           export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
-          mkdir -p wheels
-          if [[ "${wheel_uri}" =~ ^gs://xla-serving-release-artifacts/ ]]; then
-            gcloud storage cp "${wheel_uri}/*.whl" "${wheel_uri}/SHA256SUMS" wheels/
-            (cd wheels && sha256sum --check --strict SHA256SUMS)
-            diff -u <(ls -1A -I SHA256SUMS wheels | LC_ALL=C sort) \
-              <(awk '{print $2}' wheels/SHA256SUMS | LC_ALL=C sort)
+          if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
+            uv pip install xla-saved-model
+            python3 -P -c "import xla_saved_model; print('Testing with PyPI xla_saved_model:', xla_saved_model.__version__)"
+          elif [[ "${WHEEL_SOURCE}" == "gcs" ]]; then
+            wheel_uri="${GCS_WHEEL_DIR%/}"
+            if [[ ! "${wheel_uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Unexpected gcs_wheel_dir: ${GCS_WHEEL_DIR}" >&2
+              exit 1
+            fi
+            mkdir -p wheels
+            if [[ "${wheel_uri}" =~ ^gs://xla-serving-release-artifacts/ ]]; then
+              gcloud storage cp "${wheel_uri}/*.whl" "${wheel_uri}/SHA256SUMS" wheels/
+              (cd wheels && sha256sum --check --strict SHA256SUMS)
+              diff -u <(ls -1A -I SHA256SUMS wheels | LC_ALL=C sort) \
+                <(awk '{print $2}' wheels/SHA256SUMS | LC_ALL=C sort)
+            else
+              gcloud storage cp "${wheel_uri}/*.whl" wheels/
+            fi
+            shopt -s nullglob
+            py_tag="cp${PYTHON_VERSION//./}"
+            wheels_to_install=(wheels/*-py3-none-any.whl wheels/*-"${py_tag}"-*.whl)
+            if [[ ${#wheels_to_install[@]} -ne 3 ]]; then
+              echo "::error::Expected 3 wheels for ${py_tag}, found ${#wheels_to_install[@]}" >&2
+              ls -la wheels/
+              exit 1
+            fi
+            uv pip install "${wheels_to_install[@]}"
           else
-            gcloud storage cp "${wheel_uri}/*.whl" wheels/
-          fi
-          shopt -s nullglob
-          py_tag="cp${PYTHON_VERSION//./}"
-          wheels_to_install=(wheels/*-py3-none-any.whl wheels/*-"${py_tag}"-*.whl)
-          if [[ ${#wheels_to_install[@]} -ne 3 ]]; then
-            echo "::error::Expected 3 wheels for ${py_tag}, found ${#wheels_to_install[@]}" >&2
-            ls -la wheels/
+            echo "::error::Unexpected wheel_source: ${WHEEL_SOURCE}" >&2
             exit 1
           fi
-          uv pip install "${wheels_to_install[@]}"
           uv pip install "jax[cuda12]" flax grpcio
           python3 -c "import jax; print('JAX devices:', jax.devices()); assert any(d.platform == 'gpu' for d in jax.devices()), 'No GPU device found in JAX!'"
 
           mkdir -p /tmp/exported_model
           rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
-          cp -r examples /tmp/test_workspace/
+          if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
+            pypi_ver="$(python3 -P -c 'import xla_saved_model; print(xla_saved_model.__version__)')"
+            pypi_tag="v${pypi_ver}"
+            if git fetch --depth=1 origin "refs/tags/${pypi_tag}:refs/tags/${pypi_tag}" 2>/dev/null \
+              && git archive "${pypi_tag}" examples | tar -xf - -C /tmp/test_workspace \
+              && [[ -f /tmp/test_workspace/examples/nnx/run_export.py && -f /tmp/test_workspace/examples/nnx/test_prediction_client.py ]]; then
+              echo "Loaded examples/ from release tag ${pypi_tag}."
+            else
+              echo "Release tag ${pypi_tag} missing or incomplete; falling back to checked-out examples/."
+              rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
+              cp -r examples /tmp/test_workspace/
+            fi
+          else
+            cp -r examples /tmp/test_workspace/
+          fi
           (
             cd /tmp/test_workspace
             python3 -m examples.nnx.run_export --export_path=/tmp/exported_model
@@ -711,7 +804,9 @@ jobs:
       options: --init --privileged
     env:
       GCS_WHEEL_DIR: ${{ inputs.gcs_wheel_dir }}
+      WHEEL_SOURCE: ${{ inputs.wheel_source || 'gcs' }}
       GCS_DOCKER_DIR: ${{ inputs.gcs_docker_dir }}
+      IMAGE_REGISTRY: ${{ inputs.image_registry || 'staging' }}
       PYTHON_VERSION: "3.12"
 
     steps:
@@ -741,9 +836,17 @@ jobs:
             fi
           done | sort | uniq -c
 
-      - name: Install SHA256-Verified Crane and Extract Staged TPU Image
+      - name: Install SHA256-Verified Crane and Extract TPU Image
         run: |
           set -euo pipefail
+          case "${IMAGE_REGISTRY}" in
+            staging) docker_registry="${STAGING_DOCKER_REGISTRY}" ;;
+            prod) docker_registry="${PROD_DOCKER_REGISTRY}" ;;
+            *)
+              echo "::error::Unexpected image_registry: ${IMAGE_REGISTRY}" >&2
+              exit 1
+              ;;
+          esac
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "${tmp_dir}"' EXIT
           curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
@@ -768,7 +871,7 @@ jobs:
             echo "::error::Invalid digest '${digest}' for tpu-jax-only" >&2
             exit 1
           fi
-          image="${STAGING_DOCKER_REGISTRY}/tpu-jax-only@${digest}"
+          image="${docker_registry}/tpu-jax-only@${digest}"
           echo "Extracting ${image}..."
           mkdir -p /tmp/xla-serving
           crane export "${image}" - | tar -xf - -C /tmp/xla-serving
@@ -784,44 +887,66 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Install Staged Wheels and Export NNX Model
+      - name: Install Wheels and Export NNX Model
         run: |
           set -euo pipefail
-          wheel_uri="${GCS_WHEEL_DIR%/}"
-          if [[ ! "${wheel_uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::Unexpected gcs_wheel_dir: ${GCS_WHEEL_DIR}" >&2
-            exit 1
-          fi
           uv venv --python "${PYTHON_VERSION}"
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "${GITHUB_PATH}"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "${GITHUB_ENV}"
           export VIRTUAL_ENV="${GITHUB_WORKSPACE}/.venv"
           export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
-          mkdir -p wheels
-          if [[ "${wheel_uri}" =~ ^gs://xla-serving-release-artifacts/ ]]; then
-            gcloud storage cp "${wheel_uri}/*.whl" "${wheel_uri}/SHA256SUMS" wheels/
-            (cd wheels && sha256sum --check --strict SHA256SUMS)
-            diff -u <(ls -1A -I SHA256SUMS wheels | LC_ALL=C sort) \
-              <(awk '{print $2}' wheels/SHA256SUMS | LC_ALL=C sort)
+          if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
+            uv pip install xla-saved-model
+            python3 -P -c "import xla_saved_model; print('Testing with PyPI xla_saved_model:', xla_saved_model.__version__)"
+          elif [[ "${WHEEL_SOURCE}" == "gcs" ]]; then
+            wheel_uri="${GCS_WHEEL_DIR%/}"
+            if [[ ! "${wheel_uri}" =~ ^gs://xla-serving-(nightly|release)-artifacts/[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Unexpected gcs_wheel_dir: ${GCS_WHEEL_DIR}" >&2
+              exit 1
+            fi
+            mkdir -p wheels
+            if [[ "${wheel_uri}" =~ ^gs://xla-serving-release-artifacts/ ]]; then
+              gcloud storage cp "${wheel_uri}/*.whl" "${wheel_uri}/SHA256SUMS" wheels/
+              (cd wheels && sha256sum --check --strict SHA256SUMS)
+              diff -u <(ls -1A -I SHA256SUMS wheels | LC_ALL=C sort) \
+                <(awk '{print $2}' wheels/SHA256SUMS | LC_ALL=C sort)
+            else
+              gcloud storage cp "${wheel_uri}/*.whl" wheels/
+            fi
+            shopt -s nullglob
+            py_tag="cp${PYTHON_VERSION//./}"
+            wheels_to_install=(wheels/*-py3-none-any.whl wheels/*-"${py_tag}"-*.whl)
+            if [[ ${#wheels_to_install[@]} -ne 3 ]]; then
+              echo "::error::Expected 3 wheels for ${py_tag}, found ${#wheels_to_install[@]}" >&2
+              ls -la wheels/
+              exit 1
+            fi
+            uv pip install "${wheels_to_install[@]}"
           else
-            gcloud storage cp "${wheel_uri}/*.whl" wheels/
-          fi
-          shopt -s nullglob
-          py_tag="cp${PYTHON_VERSION//./}"
-          wheels_to_install=(wheels/*-py3-none-any.whl wheels/*-"${py_tag}"-*.whl)
-          if [[ ${#wheels_to_install[@]} -ne 3 ]]; then
-            echo "::error::Expected 3 wheels for ${py_tag}, found ${#wheels_to_install[@]}" >&2
-            ls -la wheels/
+            echo "::error::Unexpected wheel_source: ${WHEEL_SOURCE}" >&2
             exit 1
           fi
-          uv pip install "${wheels_to_install[@]}"
           uv pip install "jax[tpu]" flax grpcio
           python3 -c "import jax; print('JAX devices:', jax.devices()); assert any(d.platform == 'tpu' for d in jax.devices()), 'No TPU device found in JAX!'"
 
           mkdir -p /tmp/exported_model
           rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
-          cp -r examples /tmp/test_workspace/
+          if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
+            pypi_ver="$(python3 -P -c 'import xla_saved_model; print(xla_saved_model.__version__)')"
+            pypi_tag="v${pypi_ver}"
+            if git fetch --depth=1 origin "refs/tags/${pypi_tag}:refs/tags/${pypi_tag}" 2>/dev/null \
+              && git archive "${pypi_tag}" examples | tar -xf - -C /tmp/test_workspace \
+              && [[ -f /tmp/test_workspace/examples/nnx/run_export.py && -f /tmp/test_workspace/examples/nnx/test_prediction_client.py ]]; then
+              echo "Loaded examples/ from release tag ${pypi_tag}."
+            else
+              echo "Release tag ${pypi_tag} missing or incomplete; falling back to checked-out examples/."
+              rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
+              cp -r examples /tmp/test_workspace/
+            fi
+          else
+            cp -r examples /tmp/test_workspace/
+          fi
           (
             cd /tmp/test_workspace
             python3 -m examples.nnx.run_export --export_path=/tmp/exported_model
