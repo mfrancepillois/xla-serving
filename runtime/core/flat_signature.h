@@ -24,6 +24,7 @@
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 
@@ -109,7 +110,8 @@ class FlatSignature {
   // 1. If `placement_map` is empty, returns an empty vector (allowing
   //    engine defaults).
   // 2. If `placement_map` is non-empty, maps matching keys to positional
-  //    indices and defaults unmapped tensors to manifest placement or
+  //    indices and defaults unmapped tensors to `default_placements[i]` if
+  //    provided, otherwise the signature's manifest placement or
   //    Placement::kHost. Entries not found in the signature are skipped.
   //
   // Note: In the XSE execution pipeline, this method is invoked
@@ -118,7 +120,8 @@ class FlatSignature {
   // placement intrinsically via their runtime type (xla_serving::HostBuffer vs
   // xla_serving::DeviceBuffer) and bypass placement map resolution.
   std::vector<Placement> ResolvePlacements(
-      const absl::flat_hash_map<std::string, Placement>& placement_map) const;
+      const absl::flat_hash_map<std::string, Placement>& placement_map,
+      absl::Span<const Placement> default_placements = {}) const;
 
  private:
   // Populates the `name_to_index_` map.

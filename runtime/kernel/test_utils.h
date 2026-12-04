@@ -16,6 +16,7 @@
 #define XLA_SERVING_RUNTIME_KERNEL_TEST_UTILS_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
+#include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/ifrt_loaded_variable_registry.h"  // from @xla_serving
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
@@ -86,7 +88,9 @@ class StableHloRunnerOpTestHelper {
 
   absl::StatusOr<std::unique_ptr<Kernel>> MakeRunnerOp(
       std::shared_ptr<const StableHlo::Spec> stablehlo_spec,
-      std::shared_ptr<const AssignedDevices> assigned_devices) {
+      std::shared_ptr<const AssignedDevices> assigned_devices,
+      std::optional<FlatSignature> input_signature = std::nullopt,
+      std::optional<FlatSignature> output_signature = std::nullopt) {
     KernelBuilderContext builder_context;
     TF_ASSIGN_OR_RETURN(std::shared_ptr<StableHlo> stablehlo,
                         StableHlo::Create({*stablehlo_spec}));
@@ -105,6 +109,14 @@ class StableHloRunnerOpTestHelper {
         kCompilationEnvProto, static_cast<tsl::protobuf::Message*>(nullptr)));
     TF_RETURN_IF_ERROR(
         builder_context.SetConfig(kAssignedDevices, assigned_devices));
+    if (input_signature.has_value()) {
+      TF_RETURN_IF_ERROR(builder_context.SetConfig(
+          kFunctionFlatInputSignature, std::move(*input_signature)));
+    }
+    if (output_signature.has_value()) {
+      TF_RETURN_IF_ERROR(builder_context.SetConfig(
+          kFunctionFlatOutputSignature, std::move(*output_signature)));
+    }
     // Set the optimizer to nullptr and not test it on
     // `stablehlo_runner_op_test` because this behavior is tested in
     // `stablehlo_runner_test` and `stablehlo_runner_tpu_test`.

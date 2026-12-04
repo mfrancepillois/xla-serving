@@ -22,11 +22,15 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/status_matchers.h"  // from @abseil-cpp
+#include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/aot_stablehlo_runner.h"  // from @xla_serving
+#include "runtime/core/device_buffer.h"  // from @xla_serving
+#include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer_matcher.h"  // from @xla_serving
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
@@ -49,6 +53,7 @@
 #include "xla/tests/test_utils.h"  // from @xla
 #include "xla/tsl/lib/core/status_test_util.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
+#include "xla/tsl/platform/errors.h"  // from @xla
 #include "xla/tsl/platform/file_system.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -197,6 +202,56 @@ TEST_F(SimpleMlirStableHloRunnerOpTest, Basic) {
               ElementsAreArray(
                   {ValueOfType<HostBuffer>(HostBufferEq(expected_out_0_)),
                    ValueOfType<HostBuffer>(HostBufferEq(expected_out_1_))}));
+}
+
+TEST_F(SimpleMlirStableHloRunnerOpTest,
+       PlacesOutputsByNameFromOutputPlacementMap) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      const std::string stablehlo_str,
+      helper_->GetStableHloStrFromDataDependency(
+          "runtime/kernel/testdata/simple.mlir"));
+  stablehlo_spec_simple_->mlir_module = stablehlo_str;
+  stablehlo_spec_simple_->outputs[0].placement = Placement::kDevice;
+  FlatSignature input_sig(
+      {MetaArgSpec{.spec = stablehlo_spec_simple_->inputs[0], .name = "x"},
+       MetaArgSpec{.spec = stablehlo_spec_simple_->inputs[1], .name = "y"}});
+  FlatSignature output_sig(
+      {MetaArgSpec{.spec = stablehlo_spec_simple_->outputs[0], .name = "first"},
+       MetaArgSpec{.spec = stablehlo_spec_simple_->outputs[1],
+                   .name = "second"}});
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> runner,
+      helper_->MakeRunnerOp(stablehlo_spec_simple_, assigned_devices_simple_,
+                            std::move(input_sig), std::move(output_sig)));
+
+  auto run = [&](absl::flat_hash_map<std::string, Placement> placement_map)
+      -> absl::StatusOr<absl::flat_hash_map<std::string, Value>> {
+    Kernel::ExecuteContext ctx;
+    ctx.named_values = {{"x", Value(x_)}, {"y", Value(y_)}};
+    ctx.run_context.output_placement_map = std::move(placement_map);
+    TF_RETURN_IF_ERROR(runner->Run(ctx));
+    return std::move(ctx.named_values);
+  };
+
+  // Override `second` to device: `first` keeps its manifest default (device).
+  TF_ASSERT_OK_AND_ASSIGN(auto all_device,
+                          run({{"second", Placement::kDevice}}));
+  EXPECT_TRUE(all_device.at("first").IsType<DeviceBuffer>());
+  EXPECT_TRUE(all_device.at("second").IsType<DeviceBuffer>());
+
+  // Override `first` to host: `second` keeps its default (host).
+  TF_ASSERT_OK_AND_ASSIGN(auto all_host, run({{"first", Placement::kHost}}));
+  EXPECT_THAT(all_host.at("first"),
+              ValueOfType<HostBuffer>(HostBufferEq(expected_out_0_)));
+  EXPECT_THAT(all_host.at("second"),
+              ValueOfType<HostBuffer>(HostBufferEq(expected_out_1_)));
+
+  // Unmatched keys belonging to other components keep manifest defaults.
+  TF_ASSERT_OK_AND_ASSIGN(auto unmatched,
+                          run({{"other_component_out", Placement::kDevice}}));
+  EXPECT_TRUE(unmatched.at("first").IsType<DeviceBuffer>());
+  EXPECT_THAT(unmatched.at("second"),
+              ValueOfType<HostBuffer>(HostBufferEq(expected_out_1_)));
 }
 
 TEST_F(SimpleMlirStableHloRunnerOpTest, Spmd) {

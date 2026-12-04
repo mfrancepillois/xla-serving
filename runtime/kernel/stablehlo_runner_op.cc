@@ -286,7 +286,13 @@ absl::Status StableHloRunnerOp::RunInternal(ExecuteContext& context) {
   }
 
   StableHloRunnerBase::ExecuteOptions execute_options;
-  execute_options.placements = context.run_context.placements;
+  if (!context.run_context.placements.empty()) {
+    execute_options.placements = context.run_context.placements;
+  } else if (output_signature() != nullptr) {
+    execute_options.placements = output_signature()->ResolvePlacements(
+        context.run_context.output_placement_map,
+        stablehlo_runner_->default_output_placements());
+  }
   // Take only the buffers naming this component's outputs. Moving them out of
   // our own copy of the run context leaves the other kernels' copies
   // untouched, and makes it impossible to hand the same arrays to a second

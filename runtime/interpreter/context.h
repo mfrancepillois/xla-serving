@@ -52,7 +52,15 @@ struct RunContext {
   // the same position in the batch.
   std::vector<int32_t> request_ids;
   std::optional<int64_t> callback_id;
+  // Output placements in positional order for pipelines whose kernels do not
+  // carry named output signatures. Empty in keyword-arguments based pipelines,
+  // where `StableHloRunnerOp` resolves `output_placement_map` against its own
+  // `output_signature()`.
   std::vector<Placement> placements;
+  // Output placements keyed by output name, copied from
+  // `RunOptions::output_placement_map`. Used by `StableHloRunnerOp` when
+  // `placements` is empty and the kernel has a named `output_signature()`.
+  absl::flat_hash_map<std::string, Placement> output_placement_map;
   // Pre-allocated output memory supplied by the caller, keyed by component
   // output name. See `RunOptions::preallocated_output_arrays` and
   // `RunOptions::preallocated_output_host_buffers`. A kernel takes the entries
@@ -76,6 +84,7 @@ struct RunContext {
         .request_id = run_options.request_id,
         .callback_id = callback_id,
         .placements = std::move(resolved_placements),
+        .output_placement_map = run_options.output_placement_map,
         .preallocated_output_arrays = run_options.preallocated_output_arrays,
         .preallocated_output_host_buffers =
             run_options.preallocated_output_host_buffers};

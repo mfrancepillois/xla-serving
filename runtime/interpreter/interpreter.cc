@@ -1836,9 +1836,16 @@ absl::StatusOr<std::vector<Value>> Interpreter::Run(
     TF_RETURN_IF_ERROR(ValidatePreallocatedOutputs(*graph_bundle, run_options));
     TF_ASSIGN_OR_RETURN(const KernelGraph* graph,
                         GetOrCreateGraph(*graph_bundle));
-    std::vector<Placement> resolved_placements =
-        graph_bundle->signature.output_signature.ResolvePlacements(
-            run_options.output_placement_map);
+    // Keyword-arguments pipelines pass `run_options.output_placement_map`
+    // through `RunContext` so each `StableHloRunnerOp` resolves placements
+    // against its own `output_signature()`. Positional pipelines have no
+    // per-kernel output names and resolve against the pipeline signature here.
+    std::vector<Placement> resolved_placements;
+    if (!graph_bundle->keyword_arguments_execution) {
+      resolved_placements =
+          graph_bundle->signature.output_signature.ResolvePlacements(
+              run_options.output_placement_map);
+    }
     RunContext run_context = RunContext::Create(
         run_options, std::move(resolved_placements), callback_id_);
 

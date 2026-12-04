@@ -686,6 +686,16 @@ absl::StatusOr<xla::ifrt::ArrayRef> MakeCrossClientView(
   return xla::ifrt::ArrayRef(std::move(view_array));
 }
 
+std::vector<Placement> ComputeDefaultOutputPlacements(
+    absl::Span<const ArgSpec> output_specs) {
+  std::vector<Placement> placements;
+  placements.reserve(output_specs.size());
+  for (const ArgSpec& spec : output_specs) {
+    placements.push_back(spec.placement.value_or(Placement::kHost));
+  }
+  return placements;
+}
+
 }  // namespace
 
 absl::StatusOr<std::optional<absl::Span<const xla::ifrt::MemoryKind>>>
@@ -1130,6 +1140,8 @@ StableHloRunnerBase::StableHloRunnerBase(
     std::unique_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory,
     std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator)
     : model_io_metadata_(std::move(model_io_metadata)),
+      default_output_placements_(
+          ComputeDefaultOutputPlacements(model_io_metadata_.output_specs)),
       assigned_device_list_(std::move(assigned_device_list)),
       ifrt_client_(std::move(client)),
       assigned_devices_(std::move(assigned_devices)),
@@ -1842,19 +1854,8 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
     placements = std::move(options.placements);
   } else {
     // Branch 2: Manifest-declared placement with default host fallback.
-    // When runtime placement overrides are absent:
-    // 1. Defer to the model manifest placement if explicitly annotated in
-    // `io_spec.outputs[i]`.
-    // 2. Otherwise, fall back to Placement::kHost (D2H transfer).
-    placements.reserve(execution_result.outputs.size());
-    for (size_t i = 0; i < execution_result.outputs.size(); ++i) {
-      if (i < executable_bundle->io_spec.outputs.size() &&
-          executable_bundle->io_spec.outputs[i].placement.has_value()) {
-        placements.push_back(*executable_bundle->io_spec.outputs[i].placement);
-      } else {
-        placements.push_back(Placement::kHost);
-      }
-    }
+    placements = default_output_placements_;
+    placements.resize(execution_result.outputs.size(), Placement::kHost);
   }
 
   // An output the caller gave host memory for goes to the host, whatever was

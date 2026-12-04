@@ -14,6 +14,7 @@
 
 #include "runtime/core/flat_signature.h"  // from @xla_serving
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <utility>
@@ -26,6 +27,7 @@
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/strings/str_format.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "xla/tsl/platform/errors.h"  // from @xla
@@ -217,13 +219,16 @@ absl::StatusOr<std::vector<absl::string_view>> FlatSignature::GetAllNames()
 }
 
 std::vector<Placement> FlatSignature::ResolvePlacements(
-    const absl::flat_hash_map<std::string, Placement>& placement_map) const {
+    const absl::flat_hash_map<std::string, Placement>& placement_map,
+    absl::Span<const Placement> default_placements) const {
   if (placement_map.empty()) {
     return {};
   }
   std::vector<Placement> resolved(specs_.size(), Placement::kHost);
-  for (int i = 0; i < specs_.size(); ++i) {
-    if (specs_[i].spec.placement.has_value()) {
+  for (size_t i = 0; i < specs_.size(); ++i) {
+    if (i < default_placements.size()) {
+      resolved[i] = default_placements[i];
+    } else if (specs_[i].spec.placement.has_value()) {
       resolved[i] = *specs_[i].spec.placement;
     }
   }

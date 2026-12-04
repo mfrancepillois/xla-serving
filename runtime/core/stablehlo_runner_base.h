@@ -110,6 +110,9 @@ class StableHloRunnerBase {
   int GetNumInputs() const { return model_io_metadata_.num_user_inputs; }
   int GetNumOutputs() const { return model_io_metadata_.num_outputs; }
   bool has_streaming() const { return model_io_metadata_.has_streaming; }
+  absl::Span<const Placement> default_output_placements() const {
+    return default_output_placements_;
+  }
 
   std::optional<int64_t> streaming_host_callback_id() const {
     return streaming_host_callback_id_;
@@ -571,6 +574,7 @@ class StableHloRunnerBase {
           caller_device_inputs);
 
   const ModelIoMetadata model_io_metadata_;
+  const std::vector<Placement> default_output_placements_;
   const xla::ifrt::DeviceListRef assigned_device_list_;
   absl_nonnull std::shared_ptr<xla::ifrt::Client> ifrt_client_;
   mutable absl::Mutex mutex_;
