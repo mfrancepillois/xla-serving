@@ -33,6 +33,7 @@
 #include "protos/grpc/model_server_config.pb.h"  // from @xla_serving
 #include "protos/grpc/predict.pb.h"  // from @xla_serving
 #include "protos/grpc/prediction_service.grpc.pb.h"  // from @xla_serving
+#include "runtime/core/allocator.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/interpreter/interpreter.h"  // from @xla_serving
 #include "runtime/interpreter/run_options.h"  // from @xla_serving
@@ -63,6 +64,10 @@ struct OrbaxCallbackGrpcServerOptions {
   // no extra compute threads are created. Otherwise NanoRt uses its own
   // process-wide intra-op thread pool.
   bool nanort_share_computation_thread_pool = true;
+  // GPU only. If true, routes interpreter host buffer allocations through
+  // `PjRtHostAllocator` backed by the PjRt GPU client's built-in pinned host
+  // memory allocator to skip H2D/D2H staging buffers.
+  bool gpu_use_pjrt_host_allocator = false;
   // TPU only. If true, enables premapped buffer in the PjRt TPU client.
   bool tpu_use_premapped_buffer = false;
   // TPU only. Size in bytes of the premapped buffer for the PjRt TPU client
@@ -94,7 +99,8 @@ class OrbaxCallbackGrpcServer final
       std::shared_ptr<xla::ifrt::Client> client,
       std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
       std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool);
+      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
+      std::unique_ptr<xla_serving::Allocator> host_allocator = nullptr);
 
   // Backward-compatible constructor for a single model.
   OrbaxCallbackGrpcServer(
@@ -103,7 +109,8 @@ class OrbaxCallbackGrpcServer final
       std::shared_ptr<xla::ifrt::Client> client,
       std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
       std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool);
+      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
+      std::unique_ptr<xla_serving::Allocator> host_allocator = nullptr);
 
   // Creates an OrbaxCallbackGrpcServer from a ModelServerConfig.
   static absl::StatusOr<std::unique_ptr<OrbaxCallbackGrpcServer>> Create(
@@ -142,6 +149,10 @@ class OrbaxCallbackGrpcServer final
   // pool; that is safe because it does not use the pool once all executions
   // have finished.
   std::shared_ptr<xla::ifrt::Client> client_;
+  // Declared after `client_` and before `models_` so interpreters stop using
+  // `host_allocator_` before it is destroyed, and `host_allocator_` is
+  // destroyed while `client_` is still alive.
+  std::unique_ptr<xla_serving::Allocator> host_allocator_;
   std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool_;
   std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool_;
   std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool_;

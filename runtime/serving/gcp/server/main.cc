@@ -101,6 +101,10 @@ ABSL_FLAG(bool, nanort_share_computation_thread_pool, false,
           "Only used when --use_nanort_cpu_client is true. If true, the NanoRt "
           "client uses the server's computation thread pool as its intra-op "
           "thread pool instead of creating its own.");
+ABSL_FLAG(bool, gpu_use_pjrt_host_allocator, false,
+          "GPU only. If true, routes interpreter host buffer allocations "
+          "through PjRtHostAllocator backed by the PjRt GPU client's built-in "
+          "pinned host memory allocator to skip H2D/D2H staging buffers.");
 ABSL_FLAG(bool, tpu_use_premapped_buffer, false,
           "TPU only. If true, enables premapped buffer in the PjRt TPU "
           "client.");
@@ -148,6 +152,8 @@ void RunServer() {
   options.use_nanort_cpu_client = absl::GetFlag(FLAGS_use_nanort_cpu_client);
   options.nanort_share_computation_thread_pool =
       absl::GetFlag(FLAGS_nanort_share_computation_thread_pool);
+  options.gpu_use_pjrt_host_allocator =
+      absl::GetFlag(FLAGS_gpu_use_pjrt_host_allocator);
   options.tpu_use_premapped_buffer =
       absl::GetFlag(FLAGS_tpu_use_premapped_buffer);
   options.tpu_premapped_buffer_size =

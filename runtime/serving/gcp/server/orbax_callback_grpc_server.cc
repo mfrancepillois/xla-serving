@@ -27,6 +27,7 @@
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
+#include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/time/clock.h"  // from @abseil-cpp
@@ -39,7 +40,9 @@
 #include "protos/grpc/model.pb.h"  // from @xla_serving
 #include "protos/grpc/prediction_log.pb.h"  // from @xla_serving
 #include "protos/grpc/prediction_service.pb.h"  // from @xla_serving
+#include "runtime/core/allocator.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
+#include "runtime/core/pjrt_host_allocator.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/interpreter/interpreter.h"  // from @xla_serving
 #include "runtime/interpreter/run_options.h"  // from @xla_serving
@@ -141,7 +144,8 @@ tensorflow::tfrt_stub::SavedModel::Options GetSavedModelOptions(
 
 absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>> PrepareInputs(
     const xla_serving::serving::PredictRequest& request,
-    absl::string_view pipeline_name, xla_serving::Interpreter* interpreter) {
+    absl::string_view pipeline_name, xla_serving::Interpreter* interpreter,
+    xla_serving::Allocator* host_allocator) {
   TF_ASSIGN_OR_RETURN(xla_serving::KernelIODataType input_data_type,
                       interpreter->GetModelInputDataType(pipeline_name));
   bool input_expects_tensor =
@@ -167,8 +171,9 @@ absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>> PrepareInpu
 
   input_with_names.reserve(request.inputs().size());
   for (const auto& [name, host_buffer_proto] : request.inputs()) {
-    TF_ASSIGN_OR_RETURN(xla_serving::HostBuffer host_buffer,
-                        xla_serving::HostBuffer::FromProto(host_buffer_proto));
+    TF_ASSIGN_OR_RETURN(
+        xla_serving::HostBuffer host_buffer,
+        xla_serving::HostBuffer::FromProto(host_buffer_proto, host_allocator));
     input_with_names[name] = xla_serving::Value(std::move(host_buffer));
   }
   return input_with_names;
@@ -212,8 +217,10 @@ OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
     std::shared_ptr<xla::ifrt::Client> client,
     std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
     std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-    std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool)
+    std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
+    std::unique_ptr<xla_serving::Allocator> host_allocator)
     : client_(std::move(client)),
+      host_allocator_(std::move(host_allocator)),
       execute_worker_thread_pool_(std::move(execute_worker_thread_pool)),
       computation_thread_pool_(std::move(computation_thread_pool)),
       checkpoint_loader_thread_pool_(std::move(checkpoint_loader_thread_pool)),
@@ -224,8 +231,10 @@ OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
     std::shared_ptr<xla::ifrt::Client> client,
     std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
     std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-    std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool)
+    std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
+    std::unique_ptr<xla_serving::Allocator> host_allocator)
     : client_(std::move(client)),
+      host_allocator_(std::move(host_allocator)),
       execute_worker_thread_pool_(std::move(execute_worker_thread_pool)),
       computation_thread_pool_(std::move(computation_thread_pool)),
       checkpoint_loader_thread_pool_(std::move(checkpoint_loader_thread_pool)) {
@@ -302,6 +311,24 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
   LOG(INFO) << "Orbax Server initialized for Orbax platform: " << orbax_platform
             << " (Device count: " << client->device_count() << ")";
 
+  std::unique_ptr<xla_serving::Allocator> host_allocator;
+  if (pjrt_platform == "gpu" && options.gpu_use_pjrt_host_allocator) {
+    TF_ASSIGN_OR_RETURN(host_allocator,
+                        xla_serving::PjRtHostAllocator::Create(client.get()));
+  } else if (pjrt_platform == "tpu" && options.tpu_use_premapped_buffer) {
+    absl::StatusOr<std::unique_ptr<xla_serving::PjRtHostAllocator>> host_allocator_or =
+        xla_serving::PjRtHostAllocator::Create(client.get());
+    if (host_allocator_or.ok()) {
+      host_allocator = std::move(*host_allocator_or);
+    } else if (absl::IsFailedPrecondition(host_allocator_or.status())) {
+      LOG(WARNING) << "TPU PjRtClient does not expose a HostMemoryAllocator; "
+                      "falling back to DefaultAllocator: "
+                   << host_allocator_or.status();
+    } else {
+      return host_allocator_or.status();
+    }
+  }
+
   absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models;
   for (const auto& model_config : config.model_config_list().configs()) {
     const std::string& model_name = model_config.name();
@@ -338,6 +365,11 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
     create_options->ifrt_client = client;
     create_options->computation_thread_pool = computation_thread_pool.get();
     create_options->platform_name = orbax_platform;
+    if (host_allocator != nullptr) {
+      create_options->allocator = host_allocator.get();
+      create_options->use_allocator_for_d2h_dest =
+          (pjrt_platform == "gpu" && options.gpu_use_pjrt_host_allocator);
+    }
 
     // TODO: Support loading and warming up models concurrently.
     std::unique_ptr<xla_serving::Interpreter> interpreter;
@@ -358,7 +390,7 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
   auto server = std::make_unique<OrbaxCallbackGrpcServer>(
       std::move(models), client, std::move(execute_worker_thread_pool),
       std::move(computation_thread_pool),
-      std::move(checkpoint_loader_thread_pool));
+      std::move(checkpoint_loader_thread_pool), std::move(host_allocator));
 
   if (options.warmup_server) {
     for (const auto& model_config : config.model_config_list().configs()) {
@@ -444,8 +476,9 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
   VLOG(1) << "Using pipeline name: '" << pipeline_name << "'";
 
   absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>>
-      input_with_names = PrepareInputs(*request, pipeline_name,
-                                       model_entry->interpreter.get());
+      input_with_names =
+          PrepareInputs(*request, pipeline_name, model_entry->interpreter.get(),
+                        host_allocator_.get());
   if (!input_with_names.ok()) {
     record_metrics(input_with_names.status());
     reactor->Finish(ToGrpcStatus(input_with_names.status()));
@@ -510,7 +543,8 @@ OrbaxCallbackGrpcServer::RunPredictInternal(
     absl::string_view pipeline_name, const xla_serving::RunOptions& run_options) {
   TF_ASSIGN_OR_RETURN(
       auto input_with_names,
-      PrepareInputs(request, pipeline_name, model_entry.interpreter.get()));
+      PrepareInputs(request, pipeline_name, model_entry.interpreter.get(),
+                    host_allocator_.get()));
 
   return model_entry.interpreter->RunWithMapReturn(
       pipeline_name, /*positional_inputs=*/{}, input_with_names, run_options);
