@@ -54,45 +54,7 @@ ABSL_FLAG(int64_t, xla_serving_host_buffer_max_elements, int64_t{1} << 32,
 namespace xla_serving {
 namespace {
 bool DataTypeCanUseMemCpy(xla::ifrt::DType dtype) {
-  switch (dtype.kind()) {
-    case xla::ifrt::DType::Kind::kS1:
-    case xla::ifrt::DType::Kind::kU1:
-    case xla::ifrt::DType::Kind::kS2:
-    case xla::ifrt::DType::Kind::kU2:
-    case xla::ifrt::DType::Kind::kS4:
-    case xla::ifrt::DType::Kind::kU4:
-    case xla::ifrt::DType::Kind::kF4E2M1FN:
-    case xla::ifrt::DType::Kind::kPred:
-    case xla::ifrt::DType::Kind::kS8:
-    case xla::ifrt::DType::Kind::kU8:
-    case xla::ifrt::DType::Kind::kF8E3M4:
-    case xla::ifrt::DType::Kind::kF8E4M3:
-    case xla::ifrt::DType::Kind::kF8E8M0FNU:
-    // The following types are https://arxiv.org/abs/2209.05433
-    case xla::ifrt::DType::Kind::kF8E4M3FN:
-    case xla::ifrt::DType::Kind::kF8E4M3B11FNUZ:
-    case xla::ifrt::DType::Kind::kF8E4M3FNUZ:
-    case xla::ifrt::DType::Kind::kF8E5M2:
-    case xla::ifrt::DType::Kind::kF8E5M2FNUZ:
-    case xla::ifrt::DType::Kind::kS16:
-    case xla::ifrt::DType::Kind::kU16:
-    case xla::ifrt::DType::Kind::kF16:
-    case xla::ifrt::DType::Kind::kBF16:
-    case xla::ifrt::DType::Kind::kS32:
-    case xla::ifrt::DType::Kind::kU32:
-    case xla::ifrt::DType::Kind::kF32:
-    case xla::ifrt::DType::Kind::kS64:
-    case xla::ifrt::DType::Kind::kU64:
-    case xla::ifrt::DType::Kind::kF64:
-    case xla::ifrt::DType::Kind::kC64:
-    case xla::ifrt::DType::Kind::kC128:
-      return true;
-    case xla::ifrt::DType::Kind::kToken:
-    case xla::ifrt::DType::Kind::kOpaque:
-    case xla::ifrt::DType::Kind::kInvalid:
-    case xla::ifrt::DType::Kind::kString:
-      return false;
-  }
+  return dtype.bit_size().has_value();
 }
 
 absl::StatusOr<int64_t> ValidateAndGetStorageBytes(
