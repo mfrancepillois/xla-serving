@@ -199,8 +199,8 @@ cc_test(
     name = "sharding_utils_test",
     defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     deps = [
+        ":pjrt_ifrt_cpu_client_test_lib",  # buildcleaner: keep
         ":sharding_utils_test_lib",
-        "@xla//xla/python/pjrt_ifrt:tfrt_cpu_client_test_lib",  # buildcleaner: keep
     ],
 )
 

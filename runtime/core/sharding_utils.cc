@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -251,8 +250,12 @@ absl::StatusOr<int> VerifyIndexDomainsAndGetReplicas(
       offset[dim] = next_origin[dim] - prev_origin[dim];
     }
     for (int dim = 0; dim < bounded_box.dims().size(); ++dim) {
-      if (std::abs(offset[dim]) != bounded_box.dims()[dim] &&
-          offset[dim] != 0) {
+      const bool wrapped_to_zero =
+          prev_origin[dim] + bounded_box.dims()[dim] ==
+              host_buffer_shape.dims()[dim] &&
+          next_origin[dim] == 0;
+      if (offset[dim] != 0 && offset[dim] != bounded_box.dims()[dim] &&
+          !wrapped_to_zero) {
         return absl::FailedPreconditionError(absl::StrCat(
             "IndexDomains should not have gap or overlap, but got ", *prev_iter,
             " and ", *next_iter, " that have offset of [",

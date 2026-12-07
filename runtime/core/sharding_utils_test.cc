@@ -432,6 +432,46 @@ INSTANTIATE_TEST_SUITE_P(
             .device_indices = {3, 2, 1, 0},
             .sharding = Tile({2, 1, 2}),
         },
+        {
+            .split_buffers =
+                {
+                    AsHostBuffer<int32_t>({1, 2, 7, 8},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({3, 4, 9, 10},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({5, 6, 11, 12},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({13, 14, 19, 20},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({15, 16, 21, 22},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({17, 18, 23, 24},
+                                          xla::ifrt::Shape({2, 2})),
+                },
+            .expected_out_buffer = AsHostBuffer<int32_t>(
+                {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
+                 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24},
+                xla::ifrt::Shape({4, 6})),
+            .device_indices = {0, 1, 2, 3, 4, 5},
+            .sharding = Tile({2, 3}),
+        },
+        {
+            .split_buffers =
+                {
+                    AsHostBuffer<int32_t>({1}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({2}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({3}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({4}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({5}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({6}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({7}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({8}, xla::ifrt::Shape({1, 1})),
+                },
+            .expected_out_buffer = AsHostBuffer<int32_t>(
+                {1, 2, 3, 4, 5, 6, 7, 8}, xla::ifrt::Shape({2, 4})),
+            .device_indices = {0, 1, 2, 3, 4, 5, 6, 7},
+            .sharding = Tile({2, 4}),
+        },
         // Partial replication
         {
             .split_buffers =
@@ -684,6 +724,46 @@ INSTANTIATE_TEST_SUITE_P(
                 },
             .device_ids = {0, 1, 2, 3},
             .sharding = Tile({2, 1, 2}),
+        },
+        {
+            .in_buffer = AsHostBuffer<int32_t>(
+                {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
+                 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24},
+                xla::ifrt::Shape({4, 6})),
+            .expected_out_buffers =
+                {
+                    AsHostBuffer<int32_t>({1, 2, 7, 8},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({3, 4, 9, 10},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({5, 6, 11, 12},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({13, 14, 19, 20},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({15, 16, 21, 22},
+                                          xla::ifrt::Shape({2, 2})),
+                    AsHostBuffer<int32_t>({17, 18, 23, 24},
+                                          xla::ifrt::Shape({2, 2})),
+                },
+            .device_ids = {0, 1, 2, 3, 4, 5},
+            .sharding = Tile({2, 3}),
+        },
+        {
+            .in_buffer = AsHostBuffer<int32_t>({1, 2, 3, 4, 5, 6, 7, 8},
+                                               xla::ifrt::Shape({2, 4})),
+            .expected_out_buffers =
+                {
+                    AsHostBuffer<int32_t>({1}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({2}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({3}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({4}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({5}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({6}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({7}, xla::ifrt::Shape({1, 1})),
+                    AsHostBuffer<int32_t>({8}, xla::ifrt::Shape({1, 1})),
+                },
+            .device_ids = {0, 1, 2, 3, 4, 5, 6, 7},
+            .sharding = Tile({2, 4}),
         },
         // Partial replication
         {
