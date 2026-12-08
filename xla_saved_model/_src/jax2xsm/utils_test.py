@@ -249,6 +249,123 @@ class UtilsTest(parameterized.TestCase):
       )
       print(shlo_tensor_specs)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='every_input',
+          upper_bound_inputs=True,
+          expected_upper_bound_dims=((0,), (0,), (0,)),
+      ),
+      dict(
+          testcase_name='no_input',
+          upper_bound_inputs=False,
+          expected_upper_bound_dims=((), (), ()),
+      ),
+      dict(
+          testcase_name='inputs_under_a_prefix',
+          upper_bound_inputs={'a': False, 'b': True},
+          expected_upper_bound_dims=((), (0,), (0,)),
+      ),
+      dict(
+          testcase_name='single_inputs',
+          upper_bound_inputs={'a': True, 'b': (False, True)},
+          expected_upper_bound_dims=((0,), (), (0,)),
+      ),
+  )
+  def test_mark_upper_bound_inputs(
+      self, upper_bound_inputs, expected_upper_bound_dims
+  ):
+    input_signature = {
+        'a': shlo_type.ShloTensorSpec(
+            shape=(8, 4), dtype=shlo_type.ShloDType.f32
+        ),
+        'b': (
+            shlo_type.ShloTensorSpec(shape=(8,), dtype=shlo_type.ShloDType.i32),
+            shlo_type.ShloTensorSpec(
+                shape=(16, 2), dtype=shlo_type.ShloDType.f32
+            ),
+        ),
+    }
+
+    result = utils.mark_upper_bound_inputs(input_signature, upper_bound_inputs)
+
+    self.assertEqual(
+        (
+            result['a'].upper_bound_dims,
+            result['b'][0].upper_bound_dims,
+            result['b'][1].upper_bound_dims,
+        ),
+        expected_upper_bound_dims,
+    )
+
+  def test_mark_upper_bound_inputs_keeps_the_rest_of_the_spec(self):
+    input_signature = {
+        'x': shlo_type.ShloTensorSpec(
+            shape=(8, 4), dtype=shlo_type.ShloDType.f32, name='x'
+        )
+    }
+
+    result = utils.mark_upper_bound_inputs(input_signature, True)
+
+    self.assertEqual(
+        result,
+        {
+            'x': shlo_type.ShloTensorSpec(
+                shape=(8, 4),
+                dtype=shlo_type.ShloDType.f32,
+                name='x',
+                upper_bound_dims=(0,),
+            )
+        },
+    )
+    # The given signature is left untouched.
+    self.assertEqual(input_signature['x'].upper_bound_dims, ())
+
+  def test_mark_upper_bound_inputs_is_identity_for_none(self):
+    input_signature = {
+        'x': shlo_type.ShloTensorSpec(
+            shape=(8, 4), dtype=shlo_type.ShloDType.f32
+        )
+    }
+    self.assertIs(
+        utils.mark_upper_bound_inputs(input_signature, None), input_signature
+    )
+
+  def test_mark_upper_bound_inputs_rejects_structure_mismatch(self):
+    input_signature = {
+        'x': shlo_type.ShloTensorSpec(
+            shape=(8, 4), dtype=shlo_type.ShloDType.f32
+        )
+    }
+    with self.assertRaisesRegex(
+        ValueError, 'must have the structure of the inputs'
+    ):
+      utils.mark_upper_bound_inputs(input_signature, {'y': True})
+
+  def test_mark_upper_bound_inputs_rejects_non_bool_leaf(self):
+    input_signature = {
+        'x': shlo_type.ShloTensorSpec(
+            shape=(8, 4), dtype=shlo_type.ShloDType.f32
+        )
+    }
+    with self.assertRaisesRegex(ValueError, 'must be bools, got 0'):
+      utils.mark_upper_bound_inputs(input_signature, {'x': 0})
+
+  @parameterized.named_parameters(
+      dict(testcase_name='symbolic_size', shape=(None, 4)),
+      dict(testcase_name='rank_0', shape=()),
+      dict(testcase_name='unknown_rank', shape=None),
+  )
+  def test_mark_upper_bound_inputs_rejects_no_concrete_size(self, shape):
+    input_signature = {
+        'x': shlo_type.ShloTensorSpec(
+            shape=shape, dtype=shlo_type.ShloDType.f32
+        )
+    }
+    with self.assertRaisesRegex(
+        ValueError, 'without a concrete size for dimension 0'
+    ):
+      utils.mark_upper_bound_inputs(input_signature, True)
+
   def test_sharding_to_placement(self):
     self.assertEqual(
         utils.sharding_to_placement(None),

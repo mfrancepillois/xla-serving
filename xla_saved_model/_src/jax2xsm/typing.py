@@ -49,6 +49,16 @@ class ApplyFnBundle:
       signature. Only meaningful for AOT serving, so input shapes must be
       concrete: with `input_polymorphic_shapes`,
       `input_polymorphic_shape_symbol_values` is required.
+    upper_bound_inputs: The inputs whose size of dimension 0 is an upper bound
+      rather than the exact size at serving time: a pytree of bools with the
+      structure of the inputs of `apply_fn` (its second argument) or a prefix of
+      it, so `True` selects every input. The function is compiled for the full
+      size. A caller may pass fewer elements along dimension 0 of a selected
+      input; the runtime then transfers only the elements present (dynamic DMA)
+      and leaves the rest of the device buffer uninitialized, so the function
+      must not depend on them. Dimension 0 of a selected input needs a concrete
+      size, the same in all the functions exported for
+      `input_polymorphic_shape_symbol_values`. None selects no input.
   """
 
   apply_fn: ApplyFn
@@ -59,3 +69,4 @@ class ApplyFnBundle:
   )
   jax_export_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
   use_input_aliasing: bool = False
+  upper_bound_inputs: Any | None = None

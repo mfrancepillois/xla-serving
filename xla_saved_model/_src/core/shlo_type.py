@@ -118,6 +118,16 @@ class ShloTensorSpec:
     placement: Optional placement enum (e.g. type_pb2.HOST or type_pb2.DEVICE).
     host_transpose: Optional dimension permutation to apply on the host before
       passing the tensor to the compiled function.
+    upper_bound_dims: `(0,)` if the size of dimension 0 in `shape` is an upper
+      bound rather than the exact size at serving time, empty otherwise. The
+      function is compiled for `shape`; a caller may pass fewer elements along
+      dimension 0, and the runtime transfers only the elements present (dynamic
+      DMA), leaving the rest of the device buffer uninitialized. Dimension 0
+      must have a concrete size. No other dimension can be an upper bound, and
+      the runtime only supports this on model function inputs. The export sets
+      it in the signature of a function, on the inputs selected with
+      `upper_bound_inputs`; a value on a spec of the input signature passed to
+      the export has no effect on the function.
   """
 
   shape: ShloShape
@@ -128,12 +138,33 @@ class ShloTensorSpec:
   default_val: Any | None = None
   placement: Placement | None = None
   host_transpose: Sequence[int] | None = None
+  upper_bound_dims: Sequence[int] = ()
 
   def __post_init__(self) -> None:
     if self.shape is not None:
       object.__setattr__(self, "shape", tuple(self.shape))
     if self.host_transpose is not None:
       object.__setattr__(self, "host_transpose", tuple(self.host_transpose))
+    object.__setattr__(self, "upper_bound_dims", tuple(self.upper_bound_dims))
+    if self.upper_bound_dims:
+      if self.upper_bound_dims != (0,):
+        raise ValueError(
+            "upper_bound_dims must be empty or (0,), got"
+            f" {self.upper_bound_dims}; only dimension 0 can be an upper bound"
+        )
+      if self.shape is None:
+        raise ValueError(
+            "upper_bound_dims requires a shape of known rank, got shape=None"
+        )
+      if not self.shape:
+        raise ValueError(
+            f"upper_bound_dims entry 0 is out of range for shape {self.shape}"
+        )
+      if self.shape[0] is None:
+        raise ValueError(
+            "upper_bound_dims entry 0 refers to a dimension of unknown size in"
+            f" shape {self.shape}; an upper bound requires a concrete size"
+        )
     if not isinstance(self.dtype, ShloDType):
       raw_dt = self.dtype
       if hasattr(raw_dt, "as_numpy_dtype"):

@@ -15,6 +15,7 @@
 """Common utils shared between jax_to_polymorphic_function.py and main_lib.py."""
 
 from collections.abc import Iterable, Mapping, Sequence
+import dataclasses
 import itertools
 from typing import Any
 
@@ -373,6 +374,66 @@ def to_jax_spec(tree: jaxtyping.PyTree) -> jaxtyping.PyTree:
       ) from err
 
   return jax.tree.map(_convert_leaf, tree)
+
+
+def mark_upper_bound_inputs(
+    input_signature: jaxtyping.PyTree[shlo_type.ShloTensorSpec],
+    upper_bound_inputs: jaxtyping.PyTree[bool] | None,
+) -> jaxtyping.PyTree[shlo_type.ShloTensorSpec]:
+  """Marks dimension 0 of the selected inputs of a function as an upper bound.
+
+  `convert()` builds the input signature of the exported function from JAX
+  avals, which cannot tell an upper bound from an exact size. This sets
+  `ShloTensorSpec.upper_bound_dims` on the selected inputs, so that the mark
+  reaches the manifest.
+
+  Args:
+    input_signature: The specs of the inputs of an exported function.
+    upper_bound_inputs: The inputs to mark: a pytree of bools with the structure
+      of `input_signature` or a prefix of it, where a bool applies to all the
+      inputs under it. `None` marks no input.
+
+  Returns:
+    `input_signature` with `upper_bound_dims=(0,)` on the selected inputs.
+
+  Raises:
+    ValueError: If `upper_bound_inputs` is not a pytree of bools with the
+      structure of `input_signature` or a prefix of it, or if dimension 0 of a
+      selected input has no concrete size.
+  """
+  if upper_bound_inputs is None:
+    return input_signature
+  try:
+    is_upper_bound = jax.tree.broadcast(upper_bound_inputs, input_signature)
+  except ValueError as e:
+    raise ValueError(
+        "`upper_bound_inputs` must have the structure of the inputs or be a"
+        f" prefix of it: {e}"
+    ) from e
+
+  def _mark(
+      spec: shlo_type.ShloTensorSpec, selected: Any
+  ) -> shlo_type.ShloTensorSpec:
+    if not isinstance(selected, bool):
+      raise ValueError(
+          f"The leaves of `upper_bound_inputs` must be bools, got {selected!r}."
+      )
+    if not selected:
+      return spec
+    if not spec.shape or spec.shape[0] is None:
+      raise ValueError(
+          "`upper_bound_inputs` selects an input without a concrete size for"
+          f" dimension 0: {spec}. The size of dimension 0 is the upper bound,"
+          " so it must be known at export."
+      )
+    return dataclasses.replace(spec, upper_bound_dims=(0,))
+
+  return jax.tree.map(
+      _mark,
+      input_signature,
+      is_upper_bound,
+      is_leaf=lambda x: isinstance(x, shlo_type.ShloTensorSpec),
+  )
 
 
 def _concretize_polymorphic_shapes(

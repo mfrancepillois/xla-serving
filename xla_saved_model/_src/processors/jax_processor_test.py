@@ -44,6 +44,61 @@ class JaxProcessorTest(test_utils.XsmTestCase):
       # for argument-keyword split without model parameters.
       self.assertEqual(((input_spec,), {}), ((input_spec,), {}))
 
+  def test_upper_bound_inputs_reach_exported_function(self):
+    """Tests that `ApplyFnBundle.upper_bound_inputs` marks the function inputs."""
+    model = jax_model.JaxModel(
+        apply_fn_bundle=jax_model.ApplyFnBundle(
+            apply_fn=lambda params, x: x * params['w'],
+            jax_export_kwargs={'platforms': ['cpu']},
+            upper_bound_inputs=True,
+        ),
+        params={'w': jnp.array([2.0], dtype=jnp.float32)},
+    )
+    input_signature = jax.ShapeDtypeStruct(shape=(8, 1), dtype=jnp.float32)
+    processor = jax_processor.JaxProcessor(
+        name='serving_default',
+        apply_fn_bundle=model.apply_fn_bundles[jax_model.DEFAULT_METHOD_KEY],
+        params=model.params,
+    )
+
+    prepared_processor = processor.prepare(input_signature)
+
+    # The exported function's signature is ((params, inputs), {}); the mark is
+    # on the input, not on the parameters.
+    (shlo_fn,) = prepared_processor.shlo_fns
+    (params_spec, input_spec), _ = shlo_fn.input_signature
+    self.assertEqual(input_spec.shape, (8, 1))
+    self.assertEqual(input_spec.upper_bound_dims, (0,))
+    self.assertEqual(params_spec['w'].upper_bound_dims, ())
+    # And it is carried into the pipeline-level input signature.
+    self.assertEqual(
+        prepared_processor.input_signature[0][0].upper_bound_dims, (0,)
+    )
+
+  def test_upper_bound_inputs_reject_different_sizes(self):
+    """Tests that an upper-bound input needs one size for all the functions."""
+    model = jax_model.JaxModel(
+        apply_fn_bundle=jax_model.ApplyFnBundle(
+            apply_fn=lambda params, x: x * params['w'],
+            input_polymorphic_shapes='b,_',
+            input_polymorphic_shape_symbol_values={'b': (8, 32)},
+            jax_export_kwargs={'platforms': ['cpu']},
+            upper_bound_inputs=True,
+        ),
+        params={'w': jnp.array([2.0], dtype=jnp.float32)},
+    )
+    input_signature = jax.ShapeDtypeStruct(shape=(8, 1), dtype=jnp.float32)
+    processor = jax_processor.JaxProcessor(
+        name='serving_default',
+        apply_fn_bundle=model.apply_fn_bundles[jax_model.DEFAULT_METHOD_KEY],
+        params=model.params,
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, 'needs the same size of dimension 0'
+    ):
+      processor.prepare(input_signature)
+
   def test_input_signature_with_polymorphic_shape(self):
     """Tests that JaxProcessor.prepare works with polymorphic shapes."""
     model = jax_model.JaxModel(

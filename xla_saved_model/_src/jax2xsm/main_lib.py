@@ -474,6 +474,33 @@ def convert_path_to_value(
   )
 
 
+def _mark_upper_bound_inputs(
+    shlo_fn: shlo_function.ShloFunction,
+    upper_bound_inputs: jaxtyping.PyTree[bool] | None,
+) -> shlo_function.ShloFunction:
+  """Marks the inputs selected by `ApplyFnBundle.upper_bound_inputs`.
+
+  Args:
+    shlo_fn: A function converted from an `apply_fn(params, inputs)`.
+    upper_bound_inputs: See `ApplyFnBundle.upper_bound_inputs`.
+
+  Returns:
+    `shlo_fn`, with dimension 0 of the selected inputs marked as an upper bound
+    in its input signature.
+  """
+  if upper_bound_inputs is None:
+    return shlo_fn
+  # `inputs` is the second positional argument of the function.
+  positional_args, kwargs = shlo_fn.input_signature
+  positional_args = list(positional_args)
+  positional_args[1] = utils.mark_upper_bound_inputs(
+      positional_args[1], upper_bound_inputs
+  )
+  return dataclasses.replace(
+      shlo_fn, input_signature=(tuple(positional_args), kwargs)
+  )
+
+
 def convert_apply_fn_bundle_to_shlo(
     apply_fn_bundle: typing.ApplyFnBundle,
     params: jaxtyping.PyTree | None,
@@ -514,7 +541,7 @@ def convert_apply_fn_bundle_to_shlo(
           jax_mesh=jax_mesh,
       )
   )
-  return tuple(
+  shlo_fns = tuple(
       convert(
           fun_jax=fun_jax,
           args_spec=args_spec,
@@ -526,4 +553,8 @@ def convert_apply_fn_bundle_to_shlo(
           weights_name=weights_name,
       )
       for args_spec in args_specs_list
+  )
+  return tuple(
+      _mark_upper_bound_inputs(shlo_fn, apply_fn_bundle.upper_bound_inputs)
+      for shlo_fn in shlo_fns
   )

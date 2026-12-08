@@ -63,6 +63,13 @@ def _infer_polymorphic_signature(
       raise ValueError("`specs` must not be empty.")
     shapes = zip(*(s.shape for s in specs))
     poly_shape = [dims[0] if len(set(dims)) == 1 else None for dims in shapes]
+    if specs[0].upper_bound_dims and poly_shape[0] is None:
+      raise ValueError(
+          "`upper_bound_inputs` selects an input whose dimension 0 has"
+          " different sizes in the exported functions:"
+          f" {[s.shape for s in specs]}. An upper-bound input needs the same"
+          " size of dimension 0 in all of them."
+      )
     return dataclasses.replace(specs[0], shape=poly_shape)
 
   return jax.tree_util.tree_map(

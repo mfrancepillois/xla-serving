@@ -132,6 +132,58 @@ class ShloTensorSpecToTensorTypeProtoTest(
     restored_spec = type_proto_utils._from_tensor_type_proto(tensor_proto)
     self.assertEqual(restored_spec.host_transpose, (0, 3, 1, 2))
 
+  def test_upper_bound_dims_roundtrip(self):
+    spec = shlo_type.ShloTensorSpec(
+        shape=(4, 2),
+        dtype=shlo_type.ShloDType.f32,
+        upper_bound_dims=(0,),
+    )
+
+    tensor_proto = type_proto_utils.to_tensor_type_proto(spec)
+
+    expected_proto = text_format.Parse(
+        textwrap.dedent("""
+        shape: {
+          shape_with_known_rank: {
+            dimension_sizes: { size: 4 is_upper_bound: true }
+            dimension_sizes: { size: 2 }
+          }
+        }
+        dtype: f32
+        """),
+        type_pb2.TensorType(),
+    )
+    self.assertEqual(tensor_proto, expected_proto)
+    restored_spec = type_proto_utils._from_tensor_type_proto(tensor_proto)
+    self.assertEqual(restored_spec.shape, (4, 2))
+    self.assertEqual(restored_spec.upper_bound_dims, (0,))
+
+  def test_no_upper_bound_dims_restores_empty(self):
+    spec = shlo_type.ShloTensorSpec(shape=(4, 2), dtype=shlo_type.ShloDType.f32)
+    tensor_proto = type_proto_utils.to_tensor_type_proto(spec)
+    self.assertFalse(
+        tensor_proto.shape.shape_with_known_rank.dimension_sizes[
+            0
+        ].is_upper_bound
+    )
+    restored_spec = type_proto_utils._from_tensor_type_proto(tensor_proto)
+    self.assertEqual(restored_spec.upper_bound_dims, ())
+
+  def test_upper_bound_dim_without_size_is_rejected(self):
+    with self.assertRaisesRegex(ValueError, "no concrete size"):
+      type_proto_utils.to_shape_proto((None, 2), upper_bound_dims=(0,))
+
+  @parameterized.named_parameters(
+      ("unknown_rank", None, (0,), "requires a shape of known rank"),
+      ("out_of_range", (4, 2), (2,), "out of range for shape"),
+      ("negative", (4, 2), (-1,), "out of range for shape"),
+  )
+  def test_invalid_upper_bound_dims_are_rejected(
+      self, shape, upper_bound_dims, regex
+  ):
+    with self.assertRaisesRegex(ValueError, regex):
+      type_proto_utils.to_shape_proto(shape, upper_bound_dims=upper_bound_dims)
+
 
 class ShloTensorSpecPyTreeToTypeProtoTest(
     test_utils.XsmTestCase, parameterized.TestCase
