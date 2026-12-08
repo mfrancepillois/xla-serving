@@ -18,8 +18,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -37,13 +40,16 @@
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer_matcher.h"  // from @xla_serving
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
+#include "xla/array.h"  // from @xla
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
+#include "xla/python/ifrt/basic_device_list.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
 #include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/memory.h"  // from @xla
+#include "xla/python/ifrt/mock.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
@@ -1192,6 +1198,432 @@ TEST_F(CopyArrayToHostBufferTest, RejectsTiledArray) {
       CopyArrayToHostBuffer(*client_, *array, sharding, destination).Await(),
       absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
                              ::testing::HasSubstr("split across devices")));
+}
+
+template <typename T>
+std::vector<T> ReadStridedValues(const HostBuffer& buffer) {
+  absl::Span<const int64_t> dims = buffer.shape().dims();
+  if (!buffer.byte_strides().has_value() ||
+      buffer.byte_strides()->size() != dims.size()) {
+    ADD_FAILURE() << "Expected byte_strides matching rank " << dims.size();
+    return {};
+  }
+  absl::Span<const int64_t> strides = *buffer.byte_strides();
+  std::vector<T> values;
+  values.reserve(buffer.shape().num_elements());
+  const auto* base = static_cast<const uint8_t*>(buffer.base());
+  std::function<void(size_t, int64_t)> collect = [&](size_t dim,
+                                                     int64_t offset) {
+    if (dim == dims.size()) {
+      T value;
+      std::memcpy(&value, base + offset, sizeof(T));
+      values.push_back(value);
+      return;
+    }
+    for (int64_t i = 0; i < dims[dim]; ++i) {
+      collect(dim + 1, offset + i * strides[dim]);
+    }
+  };
+  collect(0, 0);
+  return values;
+}
+
+class CreateTiledHostBufferViewsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    TF_ASSERT_OK_AND_ASSIGN(client_, xla::ifrt::test_util::GetClient());
+  }
+
+  std::shared_ptr<xla::ifrt::Client> client_;
+};
+
+TEST_F(CreateTiledHostBufferViewsTest, Tiles1DZeroCopyAndSharesOwner) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2}));
+
+  HostBuffer input =
+      AsHostBuffer<int32_t>({10, 20, 30, 40}, xla::ifrt::Shape({4}));
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(input, sharding));
+  ASSERT_EQ(views.size(), 2);
+
+  const auto* input_base = static_cast<const uint8_t*>(input.base());
+  EXPECT_EQ(views[0].base(), input_base);
+  EXPECT_EQ(views[1].base(), input_base + 2 * sizeof(int32_t));
+  for (const HostBuffer& view : views) {
+    EXPECT_EQ(view.dtype(), input.dtype());
+    EXPECT_EQ(view.shape(), xla::ifrt::Shape({2}));
+    EXPECT_THAT(view.byte_strides(),
+                ::testing::Optional(::testing::ElementsAre(
+                    static_cast<int64_t>(sizeof(int32_t)))));
+    EXPECT_EQ(view.owner(), input.owner());
+  }
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[0]),
+              ::testing::ElementsAre(10, 20));
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[1]),
+              ::testing::ElementsAre(30, 40));
+
+  // Mutating `input` is immediately visible through the zero-copy view.
+  static_cast<int32_t*>(input.base())[2] = 99;
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[1]),
+              ::testing::ElementsAre(99, 40));
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, Tiles2DWithNonContiguousParentStrides) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1, 2, 3, 4, 5}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2, 3}));
+
+  std::vector<int32_t> data(24);
+  std::iota(data.begin(), data.end(), 1);
+  HostBuffer input = AsHostBuffer<int32_t>(data, xla::ifrt::Shape({4, 6}));
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(input, sharding));
+  ASSERT_EQ(views.size(), 6);
+
+  const auto* input_base = static_cast<const uint8_t*>(input.base());
+  constexpr int64_t kRowStride = 6 * sizeof(int32_t);
+  constexpr int64_t kColStride = sizeof(int32_t);
+  for (int row_tile = 0; row_tile < 2; ++row_tile) {
+    for (int col_tile = 0; col_tile < 3; ++col_tile) {
+      int idx = row_tile * 3 + col_tile;
+      SCOPED_TRACE(absl::StrCat("Tile ", idx));
+      int64_t expected_offset =
+          (row_tile * 2) * kRowStride + (col_tile * 2) * kColStride;
+      EXPECT_EQ(views[idx].base(), input_base + expected_offset);
+      EXPECT_EQ(views[idx].shape(), xla::ifrt::Shape({2, 2}));
+      EXPECT_THAT(
+          views[idx].byte_strides(),
+          ::testing::Optional(::testing::ElementsAre(kRowStride, kColStride)));
+      EXPECT_EQ(views[idx].owner(), input.owner());
+
+      std::vector<int32_t> expected;
+      for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+          expected.push_back((row_tile * 2 + r) * 6 + (col_tile * 2 + c) + 1);
+        }
+      }
+      EXPECT_THAT(ReadStridedValues<int32_t>(views[idx]),
+                  ::testing::ElementsAreArray(expected));
+    }
+  }
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, Tiles3DMultiAxisWrapAround) {
+  TF_ASSERT_OK_AND_ASSIGN(xla::ifrt::DeviceListRef device_list,
+                          xla::ifrt::test_util::GetDevices(
+                              client_.get(), {0, 1, 2, 3, 4, 5, 6, 7}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2, 2, 2}));
+
+  std::vector<int32_t> data(64);
+  std::iota(data.begin(), data.end(), 0);
+  HostBuffer input = AsHostBuffer<int32_t>(data, xla::ifrt::Shape({4, 4, 4}));
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(input, sharding));
+  ASSERT_EQ(views.size(), 8);
+
+  for (int t0 = 0; t0 < 2; ++t0) {
+    for (int t1 = 0; t1 < 2; ++t1) {
+      for (int t2 = 0; t2 < 2; ++t2) {
+        int idx = t0 * 4 + t1 * 2 + t2;
+        EXPECT_EQ(views[idx].shape(), xla::ifrt::Shape({2, 2, 2}));
+        std::vector<int32_t> expected;
+        for (int d0 = 0; d0 < 2; ++d0) {
+          for (int d1 = 0; d1 < 2; ++d1) {
+            for (int d2 = 0; d2 < 2; ++d2) {
+              expected.push_back((t0 * 2 + d0) * 16 + (t1 * 2 + d1) * 4 +
+                                 (t2 * 2 + d2));
+            }
+          }
+        }
+        EXPECT_THAT(ReadStridedValues<int32_t>(views[idx]),
+                    ::testing::ElementsAreArray(expected));
+      }
+    }
+  }
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, PartialReplicationSharesSameOffset) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1, 2, 3}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), PartialTile({1, 2, 2}));
+
+  HostBuffer input =
+      AsHostBuffer<int32_t>({1, 2, 3, 4, 5, 6, 7, 8}, xla::ifrt::Shape({2, 4}));
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(input, sharding));
+  ASSERT_EQ(views.size(), 4);
+
+  EXPECT_EQ(views[0].base(), views[1].base());
+  EXPECT_EQ(views[2].base(), views[3].base());
+  EXPECT_NE(views[0].base(), views[2].base());
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[0]),
+              ::testing::ElementsAre(1, 2, 5, 6));
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[1]),
+              ::testing::ElementsAre(1, 2, 5, 6));
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[2]),
+              ::testing::ElementsAre(3, 4, 7, 8));
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[3]),
+              ::testing::ElementsAre(3, 4, 7, 8));
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, ReversedDeviceOrderMatchesDevices) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1}));
+  // Assign tile 0 (origin [0]) to device 1 and tile 1 (origin [2]) to device 0.
+  xla::HloSharding reversed =
+      xla::HloSharding::Tile(xla::Array<int64_t>({2}, {1, 0}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), reversed);
+
+  HostBuffer input =
+      AsHostBuffer<int32_t>({10, 20, 30, 40}, xla::ifrt::Shape({4}));
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(input, sharding));
+  ASSERT_EQ(views.size(), 2);
+
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[0]),
+              ::testing::ElementsAre(30, 40));
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[1]),
+              ::testing::ElementsAre(10, 20));
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, CustomColumnMajorAndNulloptStrides) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1}));
+
+  // Column-major layout for logical shape [2, 4]:
+  //   [[1, 2, 3, 4],
+  //    [5, 6, 7, 8]]
+  auto col_major_storage = std::make_shared<std::vector<int32_t>>(
+      std::initializer_list<int32_t>{1, 5, 2, 6, 3, 7, 4, 8});
+  absl::InlinedVector<int64_t, 4> col_major_strides = {
+      static_cast<int64_t>(sizeof(int32_t)),
+      static_cast<int64_t>(2 * sizeof(int32_t))};
+  HostBuffer col_major_input(
+      col_major_storage->data(), xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+      xla::ifrt::Shape({2, 4}), col_major_strides, col_major_storage);
+  xla::ifrt::ShardingRef sharding_2d = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({1, 2}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<HostBuffer> col_views,
+      CreateTiledHostBufferViews(col_major_input, sharding_2d));
+  ASSERT_EQ(col_views.size(), 2);
+  EXPECT_THAT(col_views[0].byte_strides(),
+              ::testing::Optional(::testing::ElementsAre(4, 8)));
+  EXPECT_THAT(col_views[1].byte_strides(),
+              ::testing::Optional(::testing::ElementsAre(4, 8)));
+  EXPECT_THAT(ReadStridedValues<int32_t>(col_views[0]),
+              ::testing::ElementsAre(1, 2, 5, 6));
+  EXPECT_THAT(ReadStridedValues<int32_t>(col_views[1]),
+              ::testing::ElementsAre(3, 4, 7, 8));
+
+  // Explicit std::nullopt byte_strides and null owner fall back to default
+  // row-major strides while preserving null ownership.
+  int32_t raw_data[4] = {10, 20, 30, 40};
+  HostBuffer unowned_input(raw_data,
+                           xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                           xla::ifrt::Shape({4}), /*byte_strides=*/std::nullopt,
+                           /*owner=*/nullptr);
+  xla::ifrt::ShardingRef sharding_1d = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<HostBuffer> unowned_views,
+      CreateTiledHostBufferViews(unowned_input, sharding_1d));
+  ASSERT_EQ(unowned_views.size(), 2);
+  EXPECT_EQ(unowned_views[0].owner(), nullptr);
+  EXPECT_EQ(unowned_views[1].owner(), nullptr);
+  EXPECT_THAT(ReadStridedValues<int32_t>(unowned_views[0]),
+              ::testing::ElementsAre(10, 20));
+  EXPECT_THAT(ReadStridedValues<int32_t>(unowned_views[1]),
+              ::testing::ElementsAre(30, 40));
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, FiltersNonAddressableDevices) {
+  std::vector<std::unique_ptr<::testing::NiceMock<xla::ifrt::MockDevice>>>
+      mock_devices;
+  std::vector<xla::ifrt::Device*> raw_devices;
+  // Devices 0 and 2 are non-addressable; devices 1 and 3 are addressable.
+  for (int i = 0; i < 4; ++i) {
+    auto dev = std::make_unique<::testing::NiceMock<xla::ifrt::MockDevice>>();
+    ON_CALL(*dev, IsAddressable()).WillByDefault(::testing::Return(i % 2 == 1));
+    raw_devices.push_back(dev.get());
+    mock_devices.push_back(std::move(dev));
+  }
+  xla::ifrt::DeviceListRef device_list =
+      xla::ifrt::BasicDeviceList::Create(raw_devices);
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2, 2}));
+
+  std::vector<int32_t> data(16);
+  std::iota(data.begin(), data.end(), 1);
+  HostBuffer input = AsHostBuffer<int32_t>(data, xla::ifrt::Shape({4, 4}));
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(input, sharding));
+  ASSERT_EQ(views.size(), 2);
+  // Device 1 owns top-right tile [0..2, 2..4]; device 3 owns bottom-right
+  // tile [2..4, 2..4].
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[0]),
+              ::testing::ElementsAre(3, 4, 7, 8));
+  EXPECT_THAT(ReadStridedValues<int32_t>(views[1]),
+              ::testing::ElementsAre(11, 12, 15, 16));
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, ZeroElementShapeWithNullBase) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({1, 2}));
+
+  HostBuffer empty_input(/*base=*/nullptr,
+                         xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({0, 4}));
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<HostBuffer> views,
+                          CreateTiledHostBufferViews(empty_input, sharding));
+  ASSERT_EQ(views.size(), 2);
+  for (const HostBuffer& view : views) {
+    EXPECT_EQ(view.base(), nullptr);
+    EXPECT_EQ(view.shape(), xla::ifrt::Shape({0, 2}));
+  }
+}
+
+TEST_F(CreateTiledHostBufferViewsTest, RejectsInvalidInputs) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2}));
+  HostBuffer valid_input =
+      AsHostBuffer<int32_t>({1, 2, 3, 4}, xla::ifrt::Shape({4}));
+
+  EXPECT_THAT(CreateTiledHostBufferViews(HostBuffer(), sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("no data")));
+
+  EXPECT_THAT(CreateTiledHostBufferViews(valid_input, nullptr),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("null")));
+
+  HostBuffer null_base_input(/*base=*/nullptr,
+                             xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                             xla::ifrt::Shape({4}));
+  EXPECT_THAT(CreateTiledHostBufferViews(null_base_input, sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("null base")));
+
+  auto storage = std::make_shared<std::vector<int32_t>>(
+      std::initializer_list<int32_t>{1, 2, 3, 4});
+  HostBuffer bad_stride_input(
+      storage->data(), xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+      xla::ifrt::Shape({2, 2}), absl::InlinedVector<int64_t, 4>{4}, storage);
+  xla::ifrt::ShardingRef sharding_2d = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2, 1}));
+  EXPECT_THAT(
+      CreateTiledHostBufferViews(bad_stride_input, sharding_2d),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("Byte strides rank")));
+}
+
+TEST_F(CreateTiledHostBufferViewsTest,
+       RejectsNonTiledUnevenAndIncompatibleShardings) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1}));
+
+  HostBuffer input_4 =
+      AsHostBuffer<int32_t>({1, 2, 3, 4}, xla::ifrt::Shape({4}));
+
+  // Non-HloSharding inputs (SingleDeviceSharding and ConcreteSharding).
+  xla::ifrt::ShardingRef single_device_sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device_list->devices()[0],
+                                              xla::ifrt::MemoryKind());
+  EXPECT_THAT(CreateTiledHostBufferViews(input_4, single_device_sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("HloSharding")));
+
+  xla::ifrt::ShardingRef concrete_sharding =
+      xla::ifrt::ConcreteSharding::Create(
+          device_list, xla::ifrt::MemoryKind(), xla::ifrt::Shape({4}),
+          {xla::ifrt::Shape({2}), xla::ifrt::Shape({2})});
+  EXPECT_THAT(CreateTiledHostBufferViews(input_4, concrete_sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("HloSharding")));
+
+  // Maximal HloSharding over multiple devices.
+  xla::ifrt::ShardingRef maximal_sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Maximal(0));
+  EXPECT_THAT(CreateTiledHostBufferViews(input_4, maximal_sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("tiled")));
+
+  // Fully replicated HloSharding.
+  xla::ifrt::ShardingRef replicated_sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Replicate());
+  EXPECT_THAT(CreateTiledHostBufferViews(input_4, replicated_sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("tiled")));
+
+  // Manual HloSharding.
+  xla::ifrt::ShardingRef manual_sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), xla::HloSharding::Manual());
+  EXPECT_THAT(CreateTiledHostBufferViews(input_4, manual_sharding),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("tiled")));
+
+  // Tiled HloSharding with non-replicated subgroups (manual / maximal).
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef four_devices,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1, 2, 3}));
+  HostBuffer input_2x2 =
+      AsHostBuffer<int32_t>({1, 2, 3, 4}, xla::ifrt::Shape({2, 2}));
+  xla::ifrt::ShardingRef manual_subgroup_sharding =
+      xla::ifrt::HloSharding::Create(
+          four_devices, xla::ifrt::MemoryKind(),
+          xla::HloSharding::Subgroup(xla::TileAssignment({2, 1, 2}),
+                                     {xla::OpSharding::MANUAL}));
+  EXPECT_THAT(
+      CreateTiledHostBufferViews(input_2x2, manual_subgroup_sharding),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("non-replicated subgroups")));
+
+  xla::ifrt::ShardingRef maximal_subgroup_sharding =
+      xla::ifrt::HloSharding::Create(
+          four_devices, xla::ifrt::MemoryKind(),
+          xla::HloSharding::Subgroup(xla::TileAssignment({2, 1, 2}),
+                                     {xla::OpSharding::MAXIMAL}));
+  EXPECT_THAT(
+      CreateTiledHostBufferViews(input_2x2, maximal_subgroup_sharding),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("non-replicated subgroups")));
+
+  // Rank mismatch between input shape and sharding.
+  xla::ifrt::ShardingRef sharding_2d = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2, 1}));
+  HostBuffer input_3d =
+      AsHostBuffer<int32_t>({1, 2, 3, 4}, xla::ifrt::Shape({2, 1, 2}));
+  EXPECT_THAT(CreateTiledHostBufferViews(input_3d, sharding_2d),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Uneven tiling (3 elements across 2 tiles -> unequal shard shapes).
+  xla::ifrt::ShardingRef sharding_1d = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), Tile({2}));
+  HostBuffer input_3 = AsHostBuffer<int32_t>({1, 2, 3}, xla::ifrt::Shape({3}));
+  EXPECT_THAT(CreateTiledHostBufferViews(input_3, sharding_1d),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 }  // namespace

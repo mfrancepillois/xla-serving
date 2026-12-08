@@ -38,7 +38,8 @@
 
 namespace xla_serving::sharding_internal {
 
-// Splits the given `input_buffer` into equal shapes of slices.
+// Splits the given `input_buffer` into equal shapes of slices, allocating and
+// copying each slice into a new contiguous `HostBuffer`.
 //
 // `num_partitions_per_axis` specifies the number of partitions along
 // each axis (dimension).
@@ -46,6 +47,19 @@ absl::StatusOr<std::vector<HostBuffer>> DisassembleHostBuffer(
     const HostBuffer& input_buffer,
     const std::vector<int32_t>& num_partitions_per_axis,
     const tsl::thread::ThreadPool& thread_pool);
+
+// Validates that `sharding` is an evenly tiled `xla::ifrt::HloSharding` over
+// `input_buffer` (including partial replication, excluding non-replicated
+// subgroups) and returns one zero-copy strided `HostBuffer` view per
+// addressable device in `sharding->devices()->AddressableDeviceList()` order.
+//
+// Unlike `DisassembleHostBuffer`, which allocates and copies into contiguous
+// buffers, the returned views alias `input_buffer.base()` with
+// `input_buffer`'s byte strides and share `input_buffer.owner()`. Callers are
+// responsible for keeping the underlying memory alive if `input_buffer.owner()`
+// is null.
+absl::StatusOr<std::vector<HostBuffer>> CreateTiledHostBufferViews(
+    const HostBuffer& input_buffer, const xla::ifrt::ShardingRef& sharding);
 
 // Reassembles split HostBuffers back into one HostBuffer.
 //

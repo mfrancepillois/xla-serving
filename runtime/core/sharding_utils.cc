@@ -19,6 +19,7 @@
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -107,6 +108,30 @@ std::optional<absl::Span<const int64_t>> GetByteStrides(
     return std::nullopt;
   }
   return absl::MakeConstSpan(*host_buffer.byte_strides());
+}
+
+using ByteStrides = absl::InlinedVector<int64_t, 4>;
+
+absl::StatusOr<ByteStrides> ResolveInputByteStrides(
+    const HostBuffer& input_buffer) {
+  if (input_buffer.byte_strides().has_value()) {
+    if (input_buffer.byte_strides()->size() !=
+        input_buffer.shape().dims().size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Byte strides rank (", input_buffer.byte_strides()->size(),
+          ") does not match input shape rank (",
+          input_buffer.shape().dims().size(), ")"));
+    }
+    return *input_buffer.byte_strides();
+  }
+  std::optional<ByteStrides> default_strides = CreateDefaultStrides(
+      input_buffer.shape().dims(), input_buffer.storage_dtype());
+  if (!default_strides.has_value()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Failed to compute default byte strides for ", input_buffer.dtype(),
+        " with shape ", input_buffer.shape()));
+  }
+  return *default_strides;
 }
 
 // Shard the given `input_buffer` into equal shapes of slices.
@@ -884,6 +909,79 @@ absl::StatusOr<std::vector<HostBuffer>> DisassembleHostBuffer(
     }
   }
   return split_buffers;
+}
+
+absl::StatusOr<std::vector<HostBuffer>> CreateTiledHostBufferViews(
+    const HostBuffer& input_buffer, const xla::ifrt::ShardingRef& sharding) {
+  if (!input_buffer.has_data()) {
+    return absl::InvalidArgumentError("input_buffer has no data.");
+  }
+  if (sharding == nullptr) {
+    return absl::InvalidArgumentError("sharding must not be null.");
+  }
+  const auto* ifrt_hlo_sharding =
+      xla::ifrt::dyn_cast<const xla::ifrt::HloSharding>(sharding.get());
+  if (ifrt_hlo_sharding == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("CreateTiledHostBufferViews requires an "
+                     "xla::ifrt::HloSharding, but got ",
+                     *sharding));
+  }
+  const xla::HloSharding& hlo_sharding = ifrt_hlo_sharding->xla_hlo_sharding();
+  if (hlo_sharding.IsTuple() || !hlo_sharding.IsTiled() ||
+      hlo_sharding.HasNonReplicatedSubgroup()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "CreateTiledHostBufferViews requires a tiled HloSharding without "
+        "non-replicated subgroups, but got ",
+        hlo_sharding.ToString()));
+  }
+  if (input_buffer.base() == nullptr &&
+      input_buffer.shape().num_elements() > 0) {
+    return absl::InvalidArgumentError(
+        "input_buffer has null base pointer for non-empty shape.");
+  }
+
+  TF_ASSIGN_OR_RETURN(ByteStrides byte_strides,
+                      ResolveInputByteStrides(input_buffer));
+
+  TF_ASSIGN_OR_RETURN(std::vector<xla::ifrt::IndexDomain> index_domains,
+                      sharding->IndexDomains(
+                          input_buffer.shape(),
+                          xla::ifrt::SingleDeviceShardSemantics::kAllShards));
+  TF_RETURN_IF_ERROR(VerifyIndexDomainsAndGetReplicas(
+                         absl::MakeSpan(index_domains), input_buffer.shape())
+                         .status());
+
+  absl::Span<xla::ifrt::Device* const> sharding_devices =
+      sharding->devices()->devices();
+  if (sharding_devices.size() != index_domains.size()) {
+    return absl::InternalError(
+        absl::StrCat("IndexDomains size (", index_domains.size(),
+                     ") does not match sharding device count (",
+                     sharding_devices.size(), ")."));
+  }
+
+  std::vector<HostBuffer> shard_buffers;
+  shard_buffers.reserve(sharding->devices()->AddressableDeviceList()->size());
+  for (size_t i = 0; i < index_domains.size(); ++i) {
+    if (!sharding_devices[i]->IsAddressable()) {
+      continue;
+    }
+    const xla::ifrt::Index& origin = index_domains[i].origin();
+    int64_t byte_offset = 0;
+    for (int d = 0; d < origin.elements().size(); ++d) {
+      byte_offset += origin.elements()[d] * byte_strides[d];
+    }
+    void* shard_base =
+        byte_offset == 0 || index_domains[i].shape().num_elements() == 0
+            ? input_buffer.base()
+            : static_cast<uint8_t*>(input_buffer.base()) + byte_offset;
+    shard_buffers.emplace_back(shard_base, input_buffer.dtype(),
+                               index_domains[i].shape(), byte_strides,
+                               input_buffer.owner());
+  }
+
+  return shard_buffers;
 }
 
 absl::StatusOr<HostBuffer> MakeHostBufferFromDisassembledBuffers(
