@@ -26,6 +26,7 @@ from jax.experimental import layout as jax_layout
 import jaxtyping
 
 from xla_saved_model.protos import manifest_pb2
+from xla_saved_model.protos import type_pb2
 from xla_saved_model._src.core import compile_options_util
 from xla_saved_model._src.core import shlo_function
 from xla_saved_model._src.core import shlo_type
@@ -118,6 +119,7 @@ def jax_exported_to_shlo_fn(
     model_param_names: Sequence[str] | None = None,
     *,
     model_inputs_layout: Sequence[jax_layout.Layout] | None = None,
+    model_outputs_placement: Sequence[type_pb2.Placement | None] | None = None,
     xla_compute_type: str | None = None,
     num_input_aliased_output: int = 0,
     weights_name: str | None = None,
@@ -136,6 +138,7 @@ def jax_exported_to_shlo_fn(
       is executed.
     model_inputs_layout: Optional. A sequence of `jax_layout.Layout` objects
       specifying the layouts for the model inputs.
+    model_outputs_placement: Optional per-output placement overrides.
     xla_compute_type: Optional module-level `_xla_compute_type` frontend
       attribute (e.g. `"sparseoffload"`).
     num_input_aliased_output: The number of trailing arguments of `exported`
@@ -178,6 +181,13 @@ def jax_exported_to_shlo_fn(
   out_avals = exported.out_avals[:num_user_outputs]
   out_shardings_hlo = out_shardings_hlo[:num_user_outputs]
   out_placements = out_placements[:num_user_outputs]
+  if model_outputs_placement is not None:
+    out_placements = tuple(
+        override if override is not None else base
+        for base, override in zip(
+            out_placements, model_outputs_placement, strict=True
+        )
+    )
 
   # TODO: properly get the name for the input signature.
   shlo_in_sig, jax_in_sig_refinements = (
@@ -434,6 +444,7 @@ def convert(
     num_input_aliased_output: int = 0,
     weights_name: str | None = None,
     *,
+    model_outputs_placement: Sequence[type_pb2.Placement | None] | None = None,
     xla_compute_type: str | None = None,
 ) -> shlo_function.ShloFunction:
   """Converts a JAX function to an Orbax Model `ShloFunction`.
@@ -475,6 +486,8 @@ def convert(
       must already be jitted with those arguments donated.
     weights_name: Optional. The name of the weights object in the manifest bound
       to this function.
+    model_outputs_placement: Optional sequence of placements overriding the
+      flattened user outputs.
     xla_compute_type: Optional `_xla_compute_type` module frontend attribute
       (for example, `"sparseoffload"`).
 
@@ -512,6 +525,7 @@ def convert(
       xla_compile_options_per_platform,
       model_param_names=model_param_names,
       model_inputs_layout=model_inputs_layout,
+      model_outputs_placement=model_outputs_placement,
       xla_compute_type=xla_compute_type,
       num_input_aliased_output=num_input_aliased_output,
       weights_name=weights_name,

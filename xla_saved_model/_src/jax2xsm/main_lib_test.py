@@ -569,6 +569,42 @@ class MainLibTest(test_utils.XsmTestCase):
           'sparseoffload',
       )
 
+  def test_output_placement_overrides(self):
+    @jax.jit
+    def _stage_fn(x, y):
+      return x + y, x - y, x * y
+
+    spec = jax.ShapeDtypeStruct((4, 2), jnp.float32)
+    xsm_shlo_fn = main_lib.convert(
+        _stage_fn,
+        (spec, spec),
+        {},
+        model_outputs_placement=[type_pb2.DEVICE, None, type_pb2.HOST],
+        jax_export_kwargs={'platforms': ['cpu']},
+    )
+
+    self.assertEqual(xsm_shlo_fn.output_signature[0].placement, type_pb2.DEVICE)
+    self.assertIsNone(xsm_shlo_fn.output_signature[1].placement)
+    self.assertEqual(xsm_shlo_fn.output_signature[2].placement, type_pb2.HOST)
+
+    save_dir_path = self.create_tempdir().full_path
+    xsm_core.save(
+        {'stage_fn': xsm_shlo_fn},
+        save_dir_path,
+        xsm_core.SaveOptions(version=2),
+    )
+    manifest_proto = xsm_core.load(save_dir_path)
+    fn_sig = manifest_proto.objects['stage_fn'].function.signature
+    out_elements = fn_sig.output.tuple.elements
+    self.assertEqual(
+        out_elements[0].leaf.tensor_type.placement, type_pb2.DEVICE
+    )
+    self.assertEqual(
+        out_elements[1].leaf.tensor_type.placement,
+        type_pb2.PLACEMENT_UNSPECIFIED,
+    )
+    self.assertEqual(out_elements[2].leaf.tensor_type.placement, type_pb2.HOST)
+
 
 if __name__ == '__main__':
   absltest.main()
