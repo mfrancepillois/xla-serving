@@ -32,7 +32,9 @@
 #include "runtime/core/host_buffer_matcher.h"  // from @xla_serving
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
+#include "xla/array.h"  // from @xla
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
+#include "xla/hlo/ir/tile_assignment.h"  // from @xla
 #include "xla/pjrt/common_pjrt_client.h"  // from @xla
 #include "xla/pjrt/host_memory_allocator.h"  // from @xla
 #include "xla/pjrt/pjrt_compiler.h"  // from @xla
@@ -69,9 +71,11 @@ using ::testing::Return;
 
 // Disassembles `array` into single-device shards and verifies that every
 // addressable shard resides on the matching device in `expected_devices` and
-// matches `expected`.
-void ExpectAllShardsEq(xla::ifrt::Array& array, const HostBuffer& expected,
-                       absl::Span<xla::ifrt::Device* const> expected_devices) {
+// matches the corresponding buffer in `expected_shards`.
+void ExpectShardsEq(xla::ifrt::Array& array,
+                    absl::Span<const HostBuffer> expected_shards,
+                    absl::Span<xla::ifrt::Device* const> expected_devices) {
+  ASSERT_EQ(expected_shards.size(), expected_devices.size());
   TF_ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::ArrayRef> shards,
       array.DisassembleIntoSingleDeviceArrays(
@@ -83,16 +87,25 @@ void ExpectAllShardsEq(xla::ifrt::Array& array, const HostBuffer& expected,
                  << "Shard " << k << " of " << shards.size());
     EXPECT_THAT(shards[k]->sharding().devices()->devices(),
                 ElementsAre(expected_devices[k]));
-    ASSERT_EQ(shards[k]->shape(), expected.shape());
-    HostBuffer out(expected.dtype(), expected.shape());
+    ASSERT_EQ(shards[k]->shape(), expected_shards[k].shape());
+    HostBuffer out(expected_shards[k].dtype(), expected_shards[k].shape());
     ASSERT_THAT(
         shards[k]
             ->CopyToHostBuffer(out.base(), std::nullopt,
                                xla::ifrt::ArrayCopySemantics::kAlwaysCopy)
             .Await(),
         IsOk());
-    EXPECT_THAT(out, HostBufferEq(expected));
+    EXPECT_THAT(out, HostBufferEq(expected_shards[k]));
   }
+}
+
+// Disassembles `array` into single-device shards and verifies that every
+// addressable shard resides on the matching device in `expected_devices` and
+// matches `expected`.
+void ExpectAllShardsEq(xla::ifrt::Array& array, const HostBuffer& expected,
+                       absl::Span<xla::ifrt::Device* const> expected_devices) {
+  std::vector<HostBuffer> expected_shards(expected_devices.size(), expected);
+  ExpectShardsEq(array, expected_shards, expected_devices);
 }
 
 bool IsBackedByCommonPjRtClient(xla::ifrt::Client* client) {
@@ -715,6 +728,77 @@ TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferStridedReplicated) {
   ExpectAllShardsEq(*results[0], expected, device_list_->devices());
 }
 
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferStridedTiled) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding);
+
+  auto owner = std::make_shared<std::vector<int32_t>>(
+      std::vector<int32_t>{10, 999, 20, 999, 30, 999, 40, 999});
+  absl::InlinedVector<int64_t, 4> byte_strides = {8};
+  HostBuffer strided_in(owner->data(), xla::ifrt::DType(xla::ifrt::DType::kS32),
+                        xla::ifrt::Shape({4}), byte_strides, owner);
+
+  std::vector<HostBuffer> inputs = {strided_in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      HostBuffer out,
+      sharding_internal::MakeHostBufferFromArray(
+          *client_, *results[0], shardings[0], device_list_, *thread_pool_)
+          .Await());
+  HostBuffer expected =
+      AsHostBuffer<int32_t>({10, 20, 30, 40}, xla::ifrt::Shape({4}));
+  EXPECT_THAT(out, HostBufferEq(expected));
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTransposedTiled2D) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({1, 2});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding);
+
+  // Logical 2x4 matrix [[1, 2, 3, 4], [5, 6, 7, 8]] stored column-major.
+  auto owner = std::make_shared<std::vector<int32_t>>(
+      std::vector<int32_t>{1, 5, 2, 6, 3, 7, 4, 8});
+  absl::InlinedVector<int64_t, 4> byte_strides = {4, 8};
+  HostBuffer transposed_in(owner->data(),
+                           xla::ifrt::DType(xla::ifrt::DType::kS32),
+                           xla::ifrt::Shape({2, 4}), byte_strides, owner);
+
+  std::vector<HostBuffer> inputs = {transposed_in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  std::vector<HostBuffer> expected_shards = {
+      AsHostBuffer<int32_t>({1, 2, 5, 6}, xla::ifrt::Shape({2, 2})),
+      AsHostBuffer<int32_t>({3, 4, 7, 8}, xla::ifrt::Shape({2, 2})),
+  };
+  ExpectShardsEq(*results[0], expected_shards, device_list_->devices());
+}
+
 TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTransposed2D) {
   ArenaH2DTransferExecutor::Options options;
   TF_ASSERT_OK_AND_ASSIGN(
@@ -933,8 +1017,7 @@ TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferMixedSingleAndReplicated) {
   }
 }
 
-TEST_F(ArenaH2DTransferExecutorTest,
-       NonSingleDeviceHloShardingRoutesToDefaultPath) {
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTiled1D) {
   ASSERT_GE(device_list_->devices().size(), 2);
 
   ArenaH2DTransferExecutor::Options options;
@@ -943,17 +1026,17 @@ TEST_F(ArenaH2DTransferExecutorTest,
       ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
                                        options));
 
-  xla::ifrt::ShardingRef replicated_sharding = xla::ifrt::HloSharding::Create(
-      device_list_, xla::ifrt::MemoryKind(), xla::HloSharding::Replicate());
-  xla::ifrt::ShardingRef tiled_sharding = xla::ifrt::HloSharding::Create(
-      device_list_, xla::ifrt::MemoryKind(), xla::HloSharding::IotaTile({2}));
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding);
 
-  HostBuffer in0 = AsHostBuffer<float>({1.0f, 2.0f}, xla::ifrt::Shape({2}));
+  HostBuffer in0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({4}));
   HostBuffer in1 =
-      AsHostBuffer<int32_t>({10, 20, 30, 40}, xla::ifrt::Shape({4}));
+      AsHostBuffer<int32_t>({10, 20, 30, 40, 50, 60}, xla::ifrt::Shape({6}));
   std::vector<HostBuffer> inputs = {in0, in1};
-  std::vector<xla::ifrt::ShardingRef> shardings = {replicated_sharding,
-                                                   tiled_sharding};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding,
+                                                   ifrt_sharding};
 
   TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
                           executor->ExecuteTransfer(inputs, shardings));
@@ -967,6 +1050,362 @@ TEST_F(ArenaH2DTransferExecutorTest,
             .Await());
     EXPECT_THAT(out, HostBufferEq(inputs[i]));
   }
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTiled2D) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding_axis0 = xla::HloSharding::IotaTile({2, 1});
+  xla::ifrt::ShardingRef sharding_axis0 = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding_axis0);
+
+  xla::HloSharding tiled_sharding_axis1 = xla::HloSharding::IotaTile({1, 2});
+  xla::ifrt::ShardingRef sharding_axis1 = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding_axis1);
+
+  HostBuffer in0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f},
+                          xla::ifrt::Shape({4, 2}));
+  HostBuffer in1 = AsHostBuffer<int32_t>({10, 20, 30, 40, 50, 60, 70, 80},
+                                         xla::ifrt::Shape({2, 4}));
+
+  std::vector<HostBuffer> inputs = {in0, in1};
+  std::vector<xla::ifrt::ShardingRef> shardings = {sharding_axis0,
+                                                   sharding_axis1};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 2);
+
+  for (int i = 0; i < 2; ++i) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        HostBuffer out,
+        sharding_internal::MakeHostBufferFromArray(
+            *client_, *results[i], shardings[i], device_list_, *thread_pool_)
+            .Await());
+    EXPECT_THAT(out, HostBufferEq(inputs[i]));
+  }
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferLargeTiled2D) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  options.individual_transfer_threshold_in_bytes = 1;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding_axis0 = xla::HloSharding::IotaTile({2, 1});
+  xla::ifrt::ShardingRef sharding_axis0 = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding_axis0);
+
+  xla::HloSharding tiled_sharding_axis1 = xla::HloSharding::IotaTile({1, 2});
+  xla::ifrt::ShardingRef sharding_axis1 = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding_axis1);
+
+  HostBuffer in0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f},
+                          xla::ifrt::Shape({4, 2}));
+  HostBuffer in1 = AsHostBuffer<int32_t>({10, 20, 30, 40, 50, 60, 70, 80},
+                                         xla::ifrt::Shape({2, 4}));
+
+  std::vector<HostBuffer> inputs = {in0, in1};
+  std::vector<xla::ifrt::ShardingRef> shardings = {sharding_axis0,
+                                                   sharding_axis1};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 2);
+
+  for (int i = 0; i < 2; ++i) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        HostBuffer out,
+        sharding_internal::MakeHostBufferFromArray(
+            *client_, *results[i], shardings[i], device_list_, *thread_pool_)
+            .Await());
+    EXPECT_THAT(out, HostBufferEq(inputs[i]));
+  }
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTiled3D) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({1, 2, 1});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding);
+
+  std::vector<float> data(16);
+  for (int i = 0; i < 16; ++i) {
+    data[i] = static_cast<float>(i * 1.5f);
+  }
+  HostBuffer in = AsHostBuffer<float>(data, xla::ifrt::Shape({2, 4, 2}));
+
+  std::vector<HostBuffer> inputs = {in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      HostBuffer out,
+      sharding_internal::MakeHostBufferFromArray(
+          *client_, *results[0], shardings[0], device_list_, *thread_pool_)
+          .Await());
+  EXPECT_THAT(out, HostBufferEq(inputs[0]));
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTiled4D) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({1, 1, 2, 1});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding);
+
+  std::vector<int32_t> data(32);
+  for (int i = 0; i < 32; ++i) {
+    data[i] = i * 10;
+  }
+  HostBuffer in = AsHostBuffer<int32_t>(data, xla::ifrt::Shape({2, 2, 4, 2}));
+
+  std::vector<HostBuffer> inputs = {in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      HostBuffer out,
+      sharding_internal::MakeHostBufferFromArray(
+          *client_, *results[0], shardings[0], device_list_, *thread_pool_)
+          .Await());
+  EXPECT_THAT(out, HostBufferEq(inputs[0]));
+}
+
+TEST_F(ArenaH2DTransferExecutorTest,
+       ArenaTransferMixedSingleReplicatedAndTiledSmallAndLarge) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  // <= 16B coalesced, > 16B individual
+  options.individual_transfer_threshold_in_bytes = 16;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::ifrt::ShardingRef sharding_dev0 =
+      xla::ifrt::SingleDeviceSharding::Create(device_list_->devices()[0],
+                                              xla::ifrt::MemoryKind());
+  xla::ifrt::ShardingRef sharding_dev1 =
+      xla::ifrt::SingleDeviceSharding::Create(device_list_->devices()[1],
+                                              xla::ifrt::MemoryKind());
+  xla::HloSharding replicated_sharding = xla::HloSharding::Replicate();
+  xla::ifrt::ShardingRef sharding_replicated = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), replicated_sharding);
+  xla::HloSharding tiled_sharding_2d = xla::HloSharding::IotaTile({2, 1});
+  xla::ifrt::ShardingRef sharding_tiled_2d = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding_2d);
+  xla::HloSharding tiled_sharding_1d = xla::HloSharding::IotaTile({2});
+  xla::ifrt::ShardingRef sharding_tiled_1d = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding_1d);
+
+  // Small on dev0 (8B)
+  HostBuffer in0 = AsHostBuffer<float>({1.0f, 2.0f}, xla::ifrt::Shape({2}));
+  // Large replicated across dev0 & dev1 (32B per device)
+  HostBuffer in1 = AsHostBuffer<int32_t>(
+      {100, 200, 300, 400, 500, 600, 700, 800}, xla::ifrt::Shape({8}));
+  // Small per shard (24B total -> 12B per device)
+  HostBuffer in2 = AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f},
+                                       xla::ifrt::Shape({2, 3}));
+  // Large per shard (48B total -> 24B per device)
+  HostBuffer in3 =
+      AsHostBuffer<int32_t>({10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120},
+                            xla::ifrt::Shape({12}));
+  // Small on dev1 (8B)
+  HostBuffer in4 = AsHostBuffer<float>({9.0f, 8.0f}, xla::ifrt::Shape({2}));
+
+  std::vector<HostBuffer> inputs = {in0, in1, in2, in3, in4};
+  std::vector<xla::ifrt::ShardingRef> shardings = {
+      sharding_dev0, sharding_replicated, sharding_tiled_2d, sharding_tiled_1d,
+      sharding_dev1};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 5);
+
+  // Verify every replica of the replicated input directly.
+  ExpectAllShardsEq(*results[1], inputs[1], device_list_->devices());
+  for (int i : {0, 2, 3, 4}) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        HostBuffer out,
+        sharding_internal::MakeHostBufferFromArray(
+            *client_, *results[i], shardings[i], device_list_, *thread_pool_)
+            .Await());
+    EXPECT_THAT(out, HostBufferEq(inputs[i]));
+  }
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTiledReversedDeviceOrder) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  // Assign tile 0 (origin [0]) to device 1 and tile 1 (origin [2]) to device 0
+  // so IndexDomain origins are reversed relative to sharding->devices().
+  xla::HloSharding reversed_tile_sharding =
+      xla::HloSharding::Tile(xla::Array<int64_t>({2}, {1, 0}));
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), reversed_tile_sharding);
+
+  HostBuffer in =
+      AsHostBuffer<int32_t>({10, 20, 30, 40}, xla::ifrt::Shape({4}));
+  std::vector<HostBuffer> inputs = {in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  std::vector<HostBuffer> expected_shards = {
+      AsHostBuffer<int32_t>({30, 40}, xla::ifrt::Shape({2})),
+      AsHostBuffer<int32_t>({10, 20}, xla::ifrt::Shape({2})),
+  };
+  ExpectShardsEq(*results[0], expected_shards, device_list_->devices());
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferPartiallyReplicatedTiled) {
+  if (client_->addressable_device_count() < 4) {
+    GTEST_SKIP() << "Requires at least 4 addressable devices.";
+  }
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef four_devices,
+      xla::ifrt::test_util::GetDevices(client_.get(), {0, 1, 2, 3}));
+  // Split columns into 2 tiles and replicate each tile across 2 devices:
+  // dev0 & dev1 receive the left half, dev2 & dev3 receive the right half.
+  xla::HloSharding sharding =
+      xla::HloSharding::PartialTile(xla::TileAssignment({1, 2, 2}));
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      four_devices, xla::ifrt::MemoryKind(), sharding);
+
+  HostBuffer in = AsHostBuffer<int32_t>({1, 2, 3, 4, 5, 6, 7, 8},
+                                        xla::ifrt::Shape({2, 4}));
+  std::vector<HostBuffer> inputs = {in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  HostBuffer expected_left =
+      AsHostBuffer<int32_t>({1, 2, 5, 6}, xla::ifrt::Shape({2, 2}));
+  HostBuffer expected_right =
+      AsHostBuffer<int32_t>({3, 4, 7, 8}, xla::ifrt::Shape({2, 2}));
+  ExpectShardsEq(
+      *results[0],
+      {expected_left, expected_left, expected_right, expected_right},
+      four_devices->devices());
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ArenaTransferTiled2DMultiTile) {
+  if (client_->addressable_device_count() < 8) {
+    GTEST_SKIP() << "Requires at least 8 addressable devices.";
+  }
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef eight_devices,
+      xla::ifrt::test_util::GetDevices(client_.get(),
+                                       {0, 1, 2, 3, 4, 5, 6, 7}));
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2, 4});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      eight_devices, xla::ifrt::MemoryKind(), tiled_sharding);
+
+  std::vector<int32_t> data(32);
+  std::iota(data.begin(), data.end(), 0);
+  HostBuffer in = AsHostBuffer<int32_t>(data, xla::ifrt::Shape({4, 8}));
+  std::vector<HostBuffer> inputs = {in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          executor->ExecuteTransfer(inputs, shardings));
+  ASSERT_EQ(results.size(), 1);
+
+  std::vector<HostBuffer> expected_shards;
+  expected_shards.reserve(8);
+  for (int row_tile = 0; row_tile < 2; ++row_tile) {
+    for (int col_tile = 0; col_tile < 4; ++col_tile) {
+      std::vector<int32_t> tile_data;
+      tile_data.reserve(4);
+      for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+          tile_data.push_back((row_tile * 2 + r) * 8 + (col_tile * 2 + c));
+        }
+      }
+      expected_shards.push_back(
+          AsHostBuffer<int32_t>(tile_data, xla::ifrt::Shape({2, 2})));
+    }
+  }
+  ExpectShardsEq(*results[0], expected_shards, eight_devices->devices());
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, UnevenTiledInputReturnsError) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2});
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), tiled_sharding);
+
+  HostBuffer in =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f}, xla::ifrt::Shape({3}));
+  std::vector<HostBuffer> inputs = {in};
+  std::vector<xla::ifrt::ShardingRef> shardings = {ifrt_sharding};
+
+  EXPECT_THAT(executor->ExecuteTransfer(inputs, shardings),
+              StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 TEST_F(ArenaH2DTransferExecutorTest,
