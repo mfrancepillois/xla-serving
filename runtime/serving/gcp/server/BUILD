@@ -5,6 +5,8 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 # The following configuration is only for the public OSS version.
 # import oss_only_module
+load("@rules_distroless//apt:defs.bzl", "dpkg_statusd")
+load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
 
 config_setting(
@@ -64,6 +66,11 @@ cc_binary(
 
 # The following configuration is only for the public OSS version.
 # import oss_only_module
+exports_files([
+    "debian_gpu.lock.json",
+    "debian_gpu.yaml",
+])
+
 # Package the binary in tar layer.
 tar(
     name = "xla_serving",
@@ -74,7 +81,7 @@ tar(
 # 3. Define the Image
 oci_image(
     name = "xla_serving_image",
-    base = "@distroless_cc",
+    base = "@distroless_base_nossl",
     entrypoint = ["/runtime/serving/gcp/server/xla_serving_main_cpu"],
     tags = ["manual"],
     tars = [":xla_serving"],
@@ -96,14 +103,51 @@ tar(
     tags = ["manual"],
 )
 
+# Minimal Debian trixie runtime libraries (`libstdc++6`, `libgcc-s1`,
+# `gcc-14-base`, `zlib1g`) plus matching `/var/lib/dpkg/status.d/*` metadata
+# for the GPU image on top of `@distroless_base_nossl`. Listed first in `tars`
+# below so the small, rarely changing runtime layer stays cached across nightly
+# pushes and only the binary layer is re-uploaded.
+_GPU_DEBIAN_PACKAGES = [
+    "gcc-14-base",
+    "libgcc-s1",
+    "libstdc++6",
+    "zlib1g",
+]
+
+[
+    dpkg_statusd(
+        name = "gpu_debian_" + pkg.replace("-", "_").replace("+", "p") + "_statusd",
+        package_name = pkg,
+        control = "@gpu_debian_deps//" + pkg + "/amd64:control",
+        tags = ["manual"],
+    )
+    for pkg in _GPU_DEBIAN_PACKAGES
+]
+
+flatten(
+    name = "gpu_debian_deps_layer",
+    compress = "gzip",
+    deduplicate = True,
+    tags = ["manual"],
+    tars = [
+        "@gpu_debian_deps//" + pkg + "/amd64:data"
+        for pkg in _GPU_DEBIAN_PACKAGES
+    ] + [
+        ":gpu_debian_" + pkg.replace("-", "_").replace("+", "p") + "_statusd"
+        for pkg in _GPU_DEBIAN_PACKAGES
+    ],
+)
+
 # Define the GPU Image
 # CUDA toolkit and cuDNN shared libraries are bundled in the binary runfiles
-# (`include_cuda_libs=true` in `.bazelrc`), so `@distroless_cc` suffices; the
-# host NVIDIA kernel driver (`libcuda.so.1`, `libnvidia-ml.so.1`) is injected
-# at `docker run --gpus` time by nvidia-container-toolkit.
+# (`include_cuda_libs=true` in `.bazelrc`), so `@distroless_base_nossl` plus
+# `:gpu_debian_deps_layer` suffices; the host NVIDIA kernel driver
+# (`libcuda.so.1`, `libnvidia-ml.so.1`) is injected at `docker run --gpus` time
+# by nvidia-container-toolkit.
 oci_image(
     name = "xla_serving_image_gpu",
-    base = "@distroless_cc",
+    base = "@distroless_base_nossl",
     entrypoint = ["/runtime/serving/gcp/server/xla_serving_main_gpu"],
     env = {
         # Ensure host-injected NVIDIA driver libraries on COS/GKE
@@ -120,7 +164,10 @@ oci_image(
         "org.opencontainers.image.source": "https://github.com/openxla/xla-serving",
     },
     tags = ["manual"],
-    tars = [":xla_serving_gpu"],
+    tars = [
+        ":gpu_debian_deps_layer",
+        ":xla_serving_gpu",
+    ],
 )
 
 # Define the GPU Push destination
@@ -166,7 +213,7 @@ tar(
 # Define the TPU Image
 oci_image(
     name = "xla_serving_image_tpu",
-    base = "@distroless_cc",
+    base = "@distroless_base_nossl",
     entrypoint = ["/runtime/serving/gcp/server/xla_serving_main_tpu"],
     env = {
         # Read by the server at startup to locate the TPU PJRT plugin (same

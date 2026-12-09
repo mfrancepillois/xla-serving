@@ -1,0 +1,34 @@
+# Debian 13 (trixie) shared libraries required by the GPU serving image
+# (`xla_serving_main_gpu` dynamic libstdc++ for nvcc, plus prebuilt cuBLAS and
+# cuDNN `.so`s) on top of `gcr.io/distroless/base-nossl-debian13`.
+#
+# Kept separate from `libc6` (already provided by `base-nossl-debian13`) via
+# `resolve_transitive = False` in `MODULE.bazel` so `base-nossl-debian13`
+# remains the sole source of `libc6`.
+#
+# To refresh `debian_gpu.lock.json` after bumping snapshot timestamps below:
+#   bazel run @gpu_debian_deps//:lock
+version: 1
+
+sources:
+  - channel: trixie main
+    urls:
+      - https://snapshot.debian.org/archive/debian/20261208T203211Z
+      - https://deb.debian.org/debian
+  - channel: trixie-updates main
+    urls:
+      - https://snapshot.debian.org/archive/debian/20261208T203211Z
+      - https://deb.debian.org/debian
+  - channel: trixie-security main
+    urls:
+      - https://snapshot.debian.org/archive/debian-security/20261208T202500Z
+      - https://deb.debian.org/debian-security
+
+archs:
+  - amd64
+
+packages:
+  - gcc-14-base
+  - libgcc-s1
+  - libstdc++6
+  - zlib1g

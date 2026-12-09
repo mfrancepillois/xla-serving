@@ -23,6 +23,7 @@ bazel_dep(name = "pybind11_protobuf", version = "0.0.0-20250210-f02a2b7")
 bazel_dep(name = "re2", version = "2025-11-05.bcr.1")
 bazel_dep(name = "riegeli", version = "0.0.0-20250822-9f2744d")
 bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_distroless", version = "0.5.3")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "rules_oci", version = "1.8.0")
 bazel_dep(name = "rules_proto", version = "7.1.0")
@@ -212,14 +213,30 @@ use_repo(python_version_ext, "python_version_repo")
 
 oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
 oci.pull(
-    name = "distroless_cc",
-    # gcr.io/distroless/cc-debian13:latest as of 2026-12-08. To refresh, run:
-    #   crane digest gcr.io/distroless/cc-debian13:latest
-    digest = "sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0",
-    image = "gcr.io/distroless/cc-debian13",
+    name = "distroless_base_nossl",
+    # gcr.io/distroless/base-nossl-debian13:latest as of 2026-12-08. To refresh, run:
+    #   crane digest gcr.io/distroless/base-nossl-debian13:latest
+    digest = "sha256:f21fdfe4ede467d9ea8a6caaec1f8381ea4502243a3e8bb1c43df80c6fbaaeae",
+    image = "gcr.io/distroless/base-nossl-debian13",
     platforms = ["linux/amd64"],
 )
-use_repo(oci, "distroless_cc")
+use_repo(oci, "distroless_base_nossl")
+
+# GPU serving image runtime libraries (`libstdc++6`, `libgcc-s1`, `gcc-14-base`,
+# `zlib1g`) layered onto `@distroless_base_nossl` without pulling `libssl3t64`,
+# `libzstd1`, or `libgomp1`. `resolve_transitive = False` avoids duplicating
+# `libc6` from `@distroless_base_nossl`.
+# To refresh the lockfile, update snapshot timestamps in
+# `runtime/serving/gcp/server/debian_gpu.yaml` and run:
+#   bazel run @gpu_debian_deps//:lock
+apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
+apt.install(
+    name = "gpu_debian_deps",
+    lock = "//runtime/serving/gcp/server:debian_gpu.lock.json",
+    manifest = "//runtime/serving/gcp/server:debian_gpu.yaml",
+    resolve_transitive = False,
+)
+use_repo(apt, "gpu_debian_deps")
 
 ##############################################################
 # Dependencies defined in rules_ml_toolchain
