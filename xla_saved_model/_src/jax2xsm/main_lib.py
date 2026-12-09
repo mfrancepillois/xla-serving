@@ -62,6 +62,54 @@ class XlaCompileOptionsSupplementalInfo(
     )
 
 
+def _annotate_serialized_module_compute_type(
+    mlir_module_serialized: bytes,
+    xla_compute_type: str,
+) -> bytes:
+  """Attaches `_xla_compute_type` to a serialized StableHLO portable artifact.
+
+  `_xla_compute_type` tells the XLA compiler which compute core/device should
+  execute a module. Its standard values are "sparseoffload" (TPU SparseCore),
+  "dense" (TPU TensorCore), and "host" (CPU host offload).
+
+  Args:
+    mlir_module_serialized: Serialized StableHLO portable artifact bytes.
+    xla_compute_type: Compute type value to set on `mhlo.frontend_attributes`.
+
+  Returns:
+    Re-serialized StableHLO portable artifact bytes with `_xla_compute_type`.
+  """
+  # Lazy-import MLIR bindings so `from ...jax2xsm.main_lib import *` neither
+  # re-exports `ir`/`hlo` nor eagerly loads jaxlib MLIR extensions before
+  # TensorFlow/PyTorch C++ extensions in mixed-framework processes.
+  # pylint: disable=g-import-not-at-top
+  import jax.extend as jex
+  from jax.extend.mlir import ir
+  from jax.extend.mlir.dialects import stablehlo as hlo
+  from jax.interpreters import mlir as jax_mlir
+  # pylint: enable=g-import-not-at-top
+
+  with jax_mlir.make_ir_context():
+    module = jex.mlir.deserialize_portable_artifact(mlir_module_serialized)
+    existing: dict[str, ir.Attribute] = {}
+    if "mhlo.frontend_attributes" in module.operation.attributes:
+      existing_attr = ir.DictAttr(
+          module.operation.attributes["mhlo.frontend_attributes"]
+      )
+      for named_attr in existing_attr:
+        existing[named_attr.name] = named_attr.attr
+    existing["_xla_compute_type"] = ir.StringAttr.get(xla_compute_type)
+    module.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
+        existing
+    )
+    target_version = hlo.get_version_from_compatibility_requirement(
+        hlo.StablehloCompatibilityRequirement.WEEK_4
+    )
+    return jex.mlir.serialize_portable_artifact(
+        module, target_version, jex.backend.get_backend().serialize_with_sdy
+    )
+
+
 def jax_exported_to_shlo_fn(
     exported: jax_export.Exported,
     xla_compile_options_per_platform: (
@@ -70,6 +118,7 @@ def jax_exported_to_shlo_fn(
     model_param_names: Sequence[str] | None = None,
     *,
     model_inputs_layout: Sequence[jax_layout.Layout] | None = None,
+    xla_compute_type: str | None = None,
     num_input_aliased_output: int = 0,
     weights_name: str | None = None,
 ) -> shlo_function.ShloFunction:
@@ -87,6 +136,8 @@ def jax_exported_to_shlo_fn(
       is executed.
     model_inputs_layout: Optional. A sequence of `jax_layout.Layout` objects
       specifying the layouts for the model inputs.
+    xla_compute_type: Optional module-level `_xla_compute_type` frontend
+      attribute (e.g. `"sparseoffload"`).
     num_input_aliased_output: The number of trailing arguments of `exported`
       that are donated output buffers rather than caller-supplied inputs.
     weights_name: Optional. The name of the weights object in the manifest bound
@@ -178,12 +229,18 @@ def jax_exported_to_shlo_fn(
         XlaCompileOptionsSupplementalInfo(xla_compile_options_per_platform)
     )
 
+  mlir_module_serialized = exported.mlir_module_serialized
+  if xla_compute_type is not None:
+    mlir_module_serialized = _annotate_serialized_module_compute_type(
+        mlir_module_serialized, xla_compute_type
+    )
+
   shlo_func = shlo_function.ShloFunction(
       input_signature=shlo_in_sig,
       output_signature=shlo_out_sig,
       data_names=model_param_names,
       weights_name=weights_name,
-      mlir_module_serialized=exported.mlir_module_serialized,
+      mlir_module_serialized=mlir_module_serialized,
       calling_convention_version=exported.calling_convention_version,
       module_kept_var_idx=exported.module_kept_var_idx,
       lowering_platforms=exported.platforms,
@@ -376,6 +433,8 @@ def convert(
     ] = (),
     num_input_aliased_output: int = 0,
     weights_name: str | None = None,
+    *,
+    xla_compute_type: str | None = None,
 ) -> shlo_function.ShloFunction:
   """Converts a JAX function to an Orbax Model `ShloFunction`.
 
@@ -416,6 +475,8 @@ def convert(
       must already be jitted with those arguments donated.
     weights_name: Optional. The name of the weights object in the manifest bound
       to this function.
+    xla_compute_type: Optional `_xla_compute_type` module frontend attribute
+      (for example, `"sparseoffload"`).
 
   Returns:
     An Orbax Model `ShloFunction`.
@@ -451,6 +512,7 @@ def convert(
       xla_compile_options_per_platform,
       model_param_names=model_param_names,
       model_inputs_layout=model_inputs_layout,
+      xla_compute_type=xla_compute_type,
       num_input_aliased_output=num_input_aliased_output,
       weights_name=weights_name,
   )

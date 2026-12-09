@@ -22,6 +22,9 @@ import jax
 from jax import export as jax_export
 from jax import sharding as jax_sharding
 from jax.experimental import mesh_utils
+import jax.extend as jex
+from jax.extend.mlir import ir
+from jax.interpreters import mlir as jax_mlir
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
@@ -518,6 +521,53 @@ class MainLibTest(test_utils.XsmTestCase):
     input_tuple = fn_sig.input.tuple.elements[0].tuple.elements[0]
     w_type = input_tuple.dict.string_to_type['w'].leaf.tensor_type
     self.assertEqual(w_type.placement, type_pb2.HOST)
+
+  def test_xla_compute_type(self):
+    @jax.jit
+    def _stage_fn(x, y):
+      return x + y, x - y
+
+    spec = jax.ShapeDtypeStruct((4, 2), jnp.float32)
+    xsm_shlo_fn = main_lib.convert(
+        _stage_fn,
+        (spec, spec),
+        {},
+        xla_compute_type='sparseoffload',
+        jax_export_kwargs={'platforms': ['cpu']},
+    )
+
+    with jax_mlir.make_ir_context():
+      module = jex.mlir.deserialize_portable_artifact(
+          xsm_shlo_fn.mlir_module_serialized
+      )
+      fe_attrs = ir.DictAttr(
+          module.operation.attributes['mhlo.frontend_attributes']
+      )
+      self.assertEqual(
+          ir.StringAttr(fe_attrs['_xla_compute_type']).value,
+          'sparseoffload',
+      )
+
+    save_dir_path = self.create_tempdir().full_path
+    xsm_core.save(
+        {'stage_fn': xsm_shlo_fn},
+        save_dir_path,
+        xsm_core.SaveOptions(version=2),
+    )
+    manifest_proto = xsm_core.load(save_dir_path)
+    saved_bytes = (
+        manifest_proto.objects['stage_fn']
+        .function.body.stable_hlo_body.stable_hlo.inlined_bytes
+    )
+    with jax_mlir.make_ir_context():
+      saved_module = jex.mlir.deserialize_portable_artifact(saved_bytes)
+      saved_fe_attrs = ir.DictAttr(
+          saved_module.operation.attributes['mhlo.frontend_attributes']
+      )
+      self.assertEqual(
+          ir.StringAttr(saved_fe_attrs['_xla_compute_type']).value,
+          'sparseoffload',
+      )
 
 
 if __name__ == '__main__':
