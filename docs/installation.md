@@ -20,9 +20,10 @@ models and one container image where the model is served.
 - **NVIDIA GPU (for serving):** An NVIDIA driver supporting CUDA 12 or 13, and
   the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/)
   when running the GPU container images.
-- **Cloud TPU (for serving):** A Cloud TPU VM. The `tpu-jax-only` container
-  image bundles `libtpu.so` out of the box; you only need a local `libtpu`
-  installation if you run a bare server binary built from source.
+- **Cloud TPU (for serving):** A Cloud TPU VM. The `tpu-jax-only` and
+  `tpu-jax-with-tf` container images bundle `libtpu.so` out of the box; you only
+  need a local `libtpu` installation if you run a bare server binary built from
+  source.
 
 Exporting a model does **not** require a GPU or TPU on the export machine. JAX
 lowers functions to StableHLO for `cpu`, `cuda`, and `tpu` on any CPU host.
@@ -85,9 +86,9 @@ xsm-cli --help
 
 Prebuilt server images are published to
 `us-docker.pkg.dev/xla-serving-engine/xla-serving/`. Each platform has a lean
-JAX-only image and (for CPU and GPU) a `-with-tf` variant that compiles in
-TensorFlow support. Use `-with-tf` only when your exported bundle includes a
-`TensorflowModel` pre- or post-processing stage.
+JAX-only image and a `-with-tf` variant that compiles in TensorFlow support.
+Use `-with-tf` only when your exported bundle includes a `TensorflowModel` pre-
+or post-processing stage.
 
 | Image | `--orbax_grpc_server_platform` | Notes |
 |---|---|---|
@@ -98,6 +99,7 @@ TensorFlow support. Use `-with-tf` only when your exported bundle includes a
 | `us-docker.pkg.dev/xla-serving-engine/xla-serving/gpu-jax-cuda13` | `cuda` | Built against CUDA 13.0, cuDNN 9.12. |
 | `us-docker.pkg.dev/xla-serving-engine/xla-serving/gpu-jax-cuda13-with-tf` | `cuda` | CUDA 13.0 + TensorFlow support. |
 | `us-docker.pkg.dev/xla-serving-engine/xla-serving/tpu-jax-only` | `tpu` | Cloud TPU image with `libtpu.so` bundled at `/usr/lib/libtpu.so`. |
+| `us-docker.pkg.dev/xla-serving-engine/xla-serving/tpu-jax-with-tf` | `tpu` | Cloud TPU image with `libtpu.so` bundled and TensorFlow (TFRT) support. |
 
 Available tags:
 

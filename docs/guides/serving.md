@@ -56,8 +56,8 @@ To bind a specific GPU or MIG partition, use `--gpus '"device=0"'` or
 
 :::{tab-item} Cloud TPU
 On a Cloud TPU VM, run with `--privileged` so the container can access the TPU
-device nodes. The `tpu-jax-only` image bundles `libtpu.so` at
-`/usr/lib/libtpu.so`:
+device nodes. The TPU images (`tpu-jax-only` and `tpu-jax-with-tf`) bundle
+`libtpu.so` at `/usr/lib/libtpu.so`:
 
 ```bash
 docker run \
@@ -78,8 +78,8 @@ If you run a bare `xla_serving_main_tpu` binary outside the container, set
 ::::
 
 If your bundle contains a `TensorflowModel` stage, use the corresponding
-`-with-tf` image (`cpu-jax-with-tf`, `gpu-jax-cuda12-with-tf`, or
-`gpu-jax-cuda13-with-tf`).
+`-with-tf` image (`cpu-jax-with-tf`, `gpu-jax-cuda12-with-tf`,
+`gpu-jax-cuda13-with-tf`, or `tpu-jax-with-tf`).
 
 When all models finish loading (and optional [warmup](warmup.md) completes),
 the server begins listening on `[::]:8500`.
