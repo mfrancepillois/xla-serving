@@ -821,8 +821,7 @@ absl::StatusOr<xla_saved_model_orchestration::Pipelines> GetOexOrchestration(
 }
 
 absl::StatusOr<std::vector<const xla_saved_model_manifest::Function*>>
-GetStableHloFunctionsByObjectName(
-
+GetFunctionsByObjectName(
     const absl::flat_hash_map<std::string,
                               const xla_saved_model_manifest::TopLevelObject*>&
         manifest_objects,
@@ -837,16 +836,14 @@ GetStableHloFunctionsByObjectName(
 
   std::vector<const xla_saved_model_manifest::Function*> functions;
   if (function_obj->has_function()) {
-    // This is the case for
-    // - a StableHLO with concrete input and output shapes.
-    // - or a polymorphic StableHLO with symbolic input and output shapes.
+    // A single function, e.g., a StableHLO function with concrete or symbolic
+    // input and output shapes, or a TF function.
     functions.push_back(&function_obj->function());
   } else if (function_obj->has_poly_fn()) {
-    // This is the case for
-    // - a set of stablehlos with specific input/output shapes that are
-    //   concretized from a JAX polymorphic function. It can be a single
-    //   element set, thought this is uncommon in practice, since concretization
-    //   of a polymorphic function to a single concrete function is unnecessary.
+    // A set of functions with specific input/output shapes, e.g., StableHLOs
+    // concretized from a JAX polymorphic function. A single-element set is
+    // allowed, though uncommon, since concretizing a polymorphic function to a
+    // single concrete function is unnecessary.
     if (function_obj->poly_fn().concrete_functions().empty()) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Function object: ", function_object_name,

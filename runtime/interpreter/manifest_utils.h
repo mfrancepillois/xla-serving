@@ -176,18 +176,18 @@ absl::StatusOr<xla_saved_model_orchestration::Pipelines> GetOexOrchestration(
     absl::string_view model_path,
     const xla_saved_model_manifest::Manifest& manifest);
 
-// Gets either the `Function` or the `PolymorphicFunction` from the manifest.
-// The `Function` should be a `StableHLO` or a `TFFunction`. The
-// `PolymorphicFunction` should be a set of `StableHLO`s with concrete input and
-// output shapes that are concretized from a JAX polymorphic function.
-// Gets the StableHLO function(s) from the manifest. It can be
-// - either a single `Function` with concrete input and output shapes,
-// - or a single `Function` with symbolic input and output shapes, or
-// - or a set of `Function`s with specific input/output shapes that are
-//   concretized from a JAX polymorphic function.
+// Gets the function(s) of the manifest object named `function_object_name`:
+// - for a `Function`, a single-element vector holding it, e.g., a StableHLO
+//   function with concrete or symbolic shapes, or a TF function;
+// - for a `PolymorphicFunction`, its concrete functions, e.g., the StableHLO
+//   functions concretized from a JAX polymorphic function.
+// The function bodies are not checked, so callers that require StableHLO must
+// check them. On success, the returned vector is non-empty and every function
+// in it has a signature. Returns an error if the object is missing, is neither
+// a `Function` nor a `PolymorphicFunction`, is a `PolymorphicFunction` without
+// concrete functions, or has a function without a signature.
 absl::StatusOr<std::vector<const xla_saved_model_manifest::Function*>>
-GetStableHloFunctionsByObjectName(
-
+GetFunctionsByObjectName(
     const absl::flat_hash_map<std::string,
                               const xla_saved_model_manifest::TopLevelObject*>&
         manifest_objects,

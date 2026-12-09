@@ -424,30 +424,6 @@ absl::StatusOr<std::unique_ptr<Kernel>> BuildBatchKernel(
                              batch_runner_op_options, thread_pool);
 }
 
-// TODO: Merge this function with
-// GetStableHloFunctionsByObjectName in manifest_utils.cc.
-absl::StatusOr<const xla_saved_model_manifest::Function*> GetFunctionByObjectName(
-    const absl::flat_hash_map<std::string,
-                              const xla_saved_model_manifest::TopLevelObject*>&
-        manifest_objects,
-    absl::string_view function_object_name) {
-  if (!manifest_objects.contains(function_object_name)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Failed to find function object with name: \"",
-                     function_object_name, "\""));
-  }
-  const xla_saved_model_manifest::TopLevelObject* function_obj =
-      manifest_objects.at(function_object_name);
-
-  if (!function_obj->has_function() ||
-      !function_obj->function().has_signature()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Function object: ", function_object_name,
-                     " has no function or the function has no signature."));
-  }
-  return &function_obj->function();
-}
-
 // Holds batching configuration for different components of a pipeline.
 // The values are derived from `BatchOptions::BatchComponent` in the pipeline
 // configuration:
@@ -952,8 +928,7 @@ bool ComponentUsesInputAliasing(
         manifest_objects,
     absl::string_view function_name) {
   absl::StatusOr<std::vector<const xla_saved_model_manifest::Function*>>
-      functions =
-          GetStableHloFunctionsByObjectName(manifest_objects, function_name);
+      functions = GetFunctionsByObjectName(manifest_objects, function_name);
   if (!functions.ok()) {
     return false;
   }
@@ -1236,8 +1211,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadStableHloRunnerOp(
     const std::string& platform_name) {
   TF_ASSIGN_OR_RETURN(
       std::vector<const xla_saved_model_manifest::Function*> stablehlo_funcs,
-      GetStableHloFunctionsByObjectName(manifest_objects_,
-                                        model_function_name));
+      GetFunctionsByObjectName(manifest_objects_, model_function_name));
 
   TF_RETURN_IF_ERROR(ValidateStableHlo(stablehlo_funcs));
 
@@ -1412,8 +1386,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadModelRunnerOp(
     const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs) {
   TF_ASSIGN_OR_RETURN(
       std::vector<const xla_saved_model_manifest::Function*> stablehlo_funcs,
-      GetStableHloFunctionsByObjectName(manifest_objects_,
-                                        component.function_name()));
+      GetFunctionsByObjectName(manifest_objects_, component.function_name()));
 
   if (stablehlo_funcs.empty()) {
     return absl::InvalidArgumentError(absl::StrCat(
@@ -1461,15 +1434,17 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadOnHostFunction(
     int component_index, int total_components, bool keyword_arguments_based) {
   LOG(INFO) << "Adding function: " << component.function_name();
   TF_ASSIGN_OR_RETURN(
-      const xla_saved_model_manifest::Function* func,
-      GetFunctionByObjectName(manifest_objects_, component.function_name()));
+      std::vector<const xla_saved_model_manifest::Function*> funcs,
+      GetFunctionsByObjectName(manifest_objects_, component.function_name()));
 
   NamedSignature named_signature = keyword_arguments_based
                                        ? GetNamedSignatureOfComponent(component)
                                        : NamedSignature{};
 
-  if (func->body().has_stable_hlo_body()) {
-    if (!ShouldShloRunOnHost({func}, create_options_->platform_name)) {
+  // `funcs` is never empty. It has more than one function only for a
+  // polymorphic function, whose concrete functions are StableHLO functions.
+  if (funcs.front()->body().has_stable_hlo_body()) {
+    if (!ShouldShloRunOnHost(funcs, create_options_->platform_name)) {
       std::string error_msg =
           absl::StrCat("StableHLO function ", component.function_name(),
                        " is not supported to run on host.");
@@ -1480,7 +1455,15 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadOnHostFunction(
         named_signature.inputs, named_signature.outputs,
         /*platform_name=*/"cpu");
   } else {
-    // Handle non-StableHLO functions.
+    // Handle non-StableHLO functions. Unlike StableHLO functions, they cannot
+    // be polymorphic, since their handlers take a single function.
+    if (funcs.size() != 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Function object: ", component.function_name(), " has ", funcs.size(),
+          " concrete functions, but only StableHLO functions can be "
+          "polymorphic."));
+    }
+    const xla_saved_model_manifest::Function* func = funcs.front();
     TF_ASSIGN_OR_RETURN(std::string key, GetKeyFromProcessorMimeType(*func));
     TF_ASSIGN_OR_RETURN(OptionalFunctionHandler * handler,
                         optional_function_handler_router_.GetHandler(key));
@@ -2092,8 +2075,11 @@ absl::StatusOr<KernelIODataType> Interpreter::GetModelInputDataType(
       first_pipeline_component->function_name();
 
   TF_ASSIGN_OR_RETURN(
-      const xla_saved_model_manifest::Function* func,
-      GetFunctionByObjectName(manifest_objects_, first_component_name));
+      std::vector<const xla_saved_model_manifest::Function*> funcs,
+      GetFunctionsByObjectName(manifest_objects_, first_component_name));
+  // The concrete functions of a polymorphic function are all StableHLO
+  // functions, so the first function decides the data type.
+  const xla_saved_model_manifest::Function* func = funcs.front();
   // If the first pipeline component has a StableHLO body, the corresponding
   // kernel will take HostBuffer as input.
   if (func->body().has_stable_hlo_body()) {
@@ -2124,9 +2110,12 @@ absl::StatusOr<KernelIODataType> Interpreter::GetModelOutputDataType(
   // If the last pipeline component has a StableHLO body, the corresponding
   // kernel will return HostBuffer.
   TF_ASSIGN_OR_RETURN(
-      const xla_saved_model_manifest::Function* func,
-      GetFunctionByObjectName(manifest_objects_,
-                              last_pipeline_component->function_name()));
+      std::vector<const xla_saved_model_manifest::Function*> funcs,
+      GetFunctionsByObjectName(manifest_objects_,
+                               last_pipeline_component->function_name()));
+  // The concrete functions of a polymorphic function are all StableHLO
+  // functions, so the first function decides the data type.
+  const xla_saved_model_manifest::Function* func = funcs.front();
   if (func->body().has_stable_hlo_body()) {
     return KernelIODataType::kHostBuffer;
   }
