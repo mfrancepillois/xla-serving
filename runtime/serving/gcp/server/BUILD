@@ -134,10 +134,9 @@ oci_push(
 
 # Define the ROCm Image. Shares the `xla_serving_gpu` tar with the NVIDIA image
 # above: one binary covers both backends and `--config=rocm` selects ROCm. Build
-# it hermetically (`--config=rocm`, not `--config=rocm_local`) so that ROCm's
-# shared libraries come from the binary runfiles and the image is
-# self-contained; unlike NVIDIA, no userspace libraries are host-injected, only
-# the `/dev/kfd` and `/dev/dri` device nodes are.
+# it with `--config=rocm` so that ROCm's shared libraries come from the binary
+# runfiles and the image is self-contained; unlike NVIDIA, no userspace
+# libraries are host-injected, only the `/dev/kfd` and `/dev/dri` device nodes.
 oci_image(
     name = "xla_serving_image_rocm",
     base = "@distroless_cc",
