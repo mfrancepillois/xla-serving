@@ -33,6 +33,9 @@ class OfflineCompilerTest(parameterized.TestCase):
   # 1. Deviceless AOT Compilation Tests (Parameterized across backends)
   # ---------------------------------------------------------------------------
 
+  # The GPU PJRT plugin ignores the topology name and resolves the attached
+  # client instead, so "h100=8"/"mi350x=8" label the case but pin nothing.
+
   @parameterized.named_parameters(
       (
           "cuda_h100",

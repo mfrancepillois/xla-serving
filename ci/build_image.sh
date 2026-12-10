@@ -56,6 +56,10 @@ case "${XSE_DOCKER_VARIANT}" in
       -c opt --config=cuda_v13 --define ENABLE_TF=1 --verbose_failures
     )
     ;;
+  gpu-jax-rocm)
+    DOCKER_TARGET="//runtime/serving/gcp/server:xla_serving_pusher_rocm"
+    VARIANT_BAZEL_FLAGS=(-c opt --config=rocm --verbose_failures)
+    ;;
   tpu-jax-only)
     DOCKER_TARGET="//runtime/serving/gcp/server:xla_serving_pusher_tpu"
     VARIANT_BAZEL_FLAGS=(-c opt)

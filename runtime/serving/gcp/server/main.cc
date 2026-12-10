@@ -118,7 +118,8 @@ ABSL_FLAG(std::string, target_topology_label, "",
           "Label selecting which ahead-of-time compiled executables to load "
           "from the manifest, as passed to `xsm-cli recompile "
           "--target-topology-label`. Required to serve a bundle that contains "
-          "AOT executables; ignored for JIT-only bundles.");
+          "AOT executables; ignored for JIT-only bundles. Applies to every "
+          "model when --model_config_file is used.");
 
 void RunServer() {
   std::string server_address = absl::StrCat("[::]:", absl::GetFlag(FLAGS_port));

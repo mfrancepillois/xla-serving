@@ -132,6 +132,33 @@ oci_push(
     tags = ["manual"],
 )
 
+# Define the ROCm Image. Shares the `xla_serving_gpu` tar with the NVIDIA image
+# above: one binary covers both backends and `--config=rocm` selects ROCm. Build
+# it hermetically (`--config=rocm`, not `--config=rocm_local`) so that ROCm's
+# shared libraries come from the binary runfiles and the image is
+# self-contained; unlike NVIDIA, no userspace libraries are host-injected, only
+# the `/dev/kfd` and `/dev/dri` device nodes are.
+oci_image(
+    name = "xla_serving_image_rocm",
+    base = "@distroless_cc",
+    entrypoint = ["/runtime/serving/gcp/server/xla_serving_main_gpu"],
+    labels = {
+        "org.opencontainers.image.title": "XLA Serving Engine (ROCm)",
+        "org.opencontainers.image.description": "XLA Serving gRPC server for AMD GPU",
+        "org.opencontainers.image.source": "https://github.com/openxla/xla-serving",
+    },
+    tags = ["manual"],
+    tars = [":xla_serving_gpu"],
+)
+
+# Define the ROCm Push destination
+oci_push(
+    name = "xla_serving_pusher_rocm",
+    image = ":xla_serving_image_rocm",
+    repository = "us-docker.pkg.dev/xla-serving-engine/xla-serving/gpu-jax-rocm",
+    tags = ["manual"],
+)
+
 # Package the TPU binary in tar layer.
 tar(
     name = "xla_serving_tpu",

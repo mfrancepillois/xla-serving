@@ -562,5 +562,12 @@ XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), kXlaServingStreamOpName, "CUDA",
                              /*initialize=*/nullptr,
                              /*execute=*/kStream,
                          });
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), kXlaServingStreamOpName, "ROCM",
+                         {
+                             /*instantiate=*/kInstantiateStream,
+                             /*prepare=*/nullptr,
+                             /*initialize=*/nullptr,
+                             /*execute=*/kStream,
+                         });
 
 }  // namespace xla_serving

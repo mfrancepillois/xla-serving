@@ -107,6 +107,12 @@ common:rocm --@rules_ml_toolchain//common:stdlib=libstdc++
 common:rocm --@rules_ml_toolchain//common:static_libcxx=False
 common:rocm --@local_config_rocm//rocm:rocm_path_type=hermetic
 
+# Build against a local ROCm installation instead of the hermetic download.
+# Expands `rocm` first, so the overrides below win.
+common:rocm_local --config=rocm
+common:rocm_local --@local_config_rocm//rocm:rocm_path_type=system
+common:rocm_local --repo_env=ROCM_PATH=/opt/rocm
+
 common --experimental_repo_remote_exec
 
 # Do not use C-Ares when building gRPC.
