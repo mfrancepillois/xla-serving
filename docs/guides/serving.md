@@ -15,7 +15,7 @@ same C++ `Interpreter`:
 ### Single model
 
 Pass `--model_name`, `--model_path`, and `--orbax_grpc_server_platform` (`cpu`,
-`cuda`, or `tpu`):
+`cuda`, `rocm`, or `tpu`):
 
 ::::{tab-set}
 :::{tab-item} CPU
@@ -52,6 +52,34 @@ docker run \
 
 To bind a specific GPU or MIG partition, use `--gpus '"device=0"'` or
 `--gpus '"device=<mig-uuid>"'`.
+:::
+
+:::{tab-item} AMD GPU
+No image is published; build `xla_serving_image_rocm` from source (see
+[installation](../installation.md)). There is no container toolkit to install —
+pass the device nodes directly:
+
+```bash
+docker run \
+  --device=/dev/kfd --device=/dev/dri \
+  --security-opt seccomp=unconfined \
+  --net=host \
+  --mount type=bind,src=/tmp/classifier,dst=/models/classifier,readonly \
+  <your-rocm-image> \
+  --model_name=classifier \
+  --model_path=/models/classifier \
+  --orbax_grpc_server_platform=rocm \
+  --port=8500 \
+  --use_insecure_grpc_credentials=true
+```
+
+Running as a non-root user additionally needs `--group-add <gid>` with the
+numeric group of `/dev/dri/renderD128`; the distroless base has no group names
+to match against.
+
+`cuda` and `rocm` both map to PJRT's `gpu` platform, so the server checks them
+against the backend it was built for and refuses a mismatch at startup rather
+than failing later during model load.
 :::
 
 :::{tab-item} Cloud TPU
@@ -137,7 +165,8 @@ server key and certificate chain:
 | `--model_name` | `""` | Name of the single model to serve (paired with `--model_path`). |
 | `--model_path` | `""` | Path to the exported bundle directory. |
 | `--model_config_file` | `""` | Path to a `ModelServerConfig` textproto for serving one or more models. Mutually exclusive with `--model_name`/`--model_path`. |
-| `--orbax_grpc_server_platform` | `""` | Target hardware platform: `cpu`, `cuda`, or `tpu`. |
+| `--orbax_grpc_server_platform` | `""` | Target hardware platform: `cpu`, `cuda`, `rocm`, or `tpu`. |
+| `--target_topology_label` | `""` | Label selecting which AOT executables to load from the manifest, matching `xsm-cli recompile --target-topology-label`. Required for bundles containing AOT executables; ignored for JIT-only bundles. Applies to every model when `--model_config_file` is used. |
 | `--warmup_server` | `false` | Replay `assets.extra/xla_serving_warmup_requests` before opening the gRPC port. Fails startup if the file is missing. |
 | `--use_insecure_grpc_credentials` | `false` | Use plaintext gRPC without TLS (development/local use only). |
 | `--server_private_key_path` | `""` | Path to PEM-encoded server private key for TLS. |
@@ -311,7 +340,7 @@ directly instead of running the standalone gRPC server:
 auto options = std::make_unique<xla_serving::InterpreterCreateOptions>();
 options->model_path = "/models/classifier";
 options->model_name = "classifier";
-options->platform_name = "cpu";  // "cpu", "cuda", or "tpu"
+options->platform_name = "cpu";  // "cpu", "cuda", "rocm", or "tpu"
 
 TF_ASSIGN_OR_RETURN(std::unique_ptr<xla_serving::Interpreter> interpreter,
                     xla_serving::Interpreter::Create(std::move(options)));

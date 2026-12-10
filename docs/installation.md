@@ -20,13 +20,20 @@ models and one container image where the model is served.
 - **NVIDIA GPU (for serving):** An NVIDIA driver supporting CUDA 12 or 13, and
   the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/)
   when running the GPU container images.
+- **AMD GPU (for serving):** An AMD Instinct accelerator, `gfx942` (MI300X,
+  MI325X) or `gfx950` (MI350X, MI355X), with ROCm 6.2+ for `gfx942` or 7.0+ for
+  `gfx950`. No container toolkit is needed; the container is given `/dev/kfd`
+  and `/dev/dri` directly. No ROCm image is published — build from source.
 - **Cloud TPU (for serving):** A Cloud TPU VM. The `tpu-jax-only` and
   `tpu-jax-with-tf` container images bundle `libtpu.so` out of the box; you only
   need a local `libtpu` installation if you run a bare server binary built from
   source.
 
 Exporting a model does **not** require a GPU or TPU on the export machine. JAX
-lowers functions to StableHLO for `cpu`, `cuda`, and `tpu` on any CPU host.
+lowers functions to StableHLO for `cpu`, `cuda`, `rocm`, and `tpu` on any CPU
+host. Compiling ahead of time is different: it resolves an *attached* topology,
+so AOT for `rocm` needs a JAX with a working ROCm backend on the compiling
+machine.
 
 ## Python packages
 
@@ -101,6 +108,9 @@ or post-processing stage.
 | `us-docker.pkg.dev/xla-serving-engine/xla-serving/tpu-jax-only` | `tpu` | Cloud TPU image with `libtpu.so` bundled at `/usr/lib/libtpu.so`. |
 | `us-docker.pkg.dev/xla-serving-engine/xla-serving/tpu-jax-with-tf` | `tpu` | Cloud TPU image with `libtpu.so` bundled and TensorFlow (TFRT) support. |
 
+No AMD GPU image is published. The `xla_serving_image_rocm` target builds one
+from source; see [Building from source](#building-from-source).
+
 Available tags:
 
 - `latest` — rolling release of the verified serving image (updated for base-image security patches and runtime updates, independently of Python wheel versions)
@@ -164,6 +174,12 @@ bazel build \
   --config=cuda_v13 \
   //runtime/serving/gcp/server:xla_serving_main_gpu
 
+# AMD GPU (the `_gpu` target again; `--config=rocm` selects the backend)
+bazel build \
+  -c opt \
+  --config=rocm \
+  //runtime/serving/gcp/server:xla_serving_main_gpu
+
 # Cloud TPU
 bazel build \
   -c opt \
@@ -172,6 +188,13 @@ bazel build \
 
 Add `--define ENABLE_TF=1` to any command above to compile in TensorFlow
 support for `TensorflowModel` stages.
+
+One `xla_serving_main_gpu` binary covers both GPU backends; the `--config`
+selects which. ROCm code is generated for `gfx942` and `gfx950` by default, so
+the same binary runs on either. Narrow it with
+`--repo_env=TF_ROCM_AMDGPU_TARGETS=gfx942` to cut build time, at the cost of a
+machine-specific binary — that is a repository-rule input, so switching
+invalidates much of the build.
 
 The compiled binary is placed at
 `bazel-bin/runtime/serving/gcp/server/xla_serving_main_<platform>` and accepts
@@ -196,8 +219,9 @@ bazel run \
 ```
 
 Use `xla_serving_pusher_gpu` (with `--config=cuda_v12` or `--config=cuda_v13`)
-for GPU and `xla_serving_pusher_tpu` for TPU. Add `--define ENABLE_TF=1` for
-the TensorFlow-enabled variants.
+for NVIDIA GPU, `xla_serving_pusher_rocm` (with `--config=rocm`) for AMD GPU,
+and `xla_serving_pusher_tpu` for TPU. Add `--define ENABLE_TF=1` for the
+TensorFlow-enabled variants.
 
 ### Python wheels
 

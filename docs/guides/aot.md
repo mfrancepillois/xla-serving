@@ -38,7 +38,7 @@ Without this, `recompile` fails with an opaque XLA error mentioning
 
 **A single lowering platform.** Lower the function for the one platform
 you are compiling for. A multi-platform export (`platforms=['cpu', 'cuda',
-'tpu']`) adds a hidden platform-index argument to the module; the JIT path
+'rocm', 'tpu']`) adds a hidden platform-index argument to the module; the JIT path
 handles it, but an executable compiled from it currently fails at run time
 with `Execution supplied N arguments but compiled program expected N+1`.
 If you need the same model on several platforms, export once per platform.
@@ -94,6 +94,26 @@ xsm-cli recompile \
 `--autotune-database-path` accepts a `.pb` or `.textproto` file (read
 only) or a directory (read-write per-fusion cache).
 :::
+:::{tab-item} ROCm
+The same autotune story as CUDA — the cache is routed through `xla_gpu_*`
+debug options, which apply to both GPU backends:
+
+```bash
+xsm-cli recompile \
+  --input-model-path=/tmp/m \
+  --output-model-path=/tmp/m_aot \
+  --platform=rocm \
+  --target-topology-label=rocm_mi300x \
+  --autotune-database-path=/tmp/autotune.pb
+```
+
+Unlike CUDA, compilation resolves an *attached* topology, so this needs a JAX
+with a working ROCm backend on the compiling machine. A JAX built for a
+different `gfx` than the one you run on enumerates devices perfectly well, then
+fails during autotuning with `hipGetFuncBySymbol: hipError_t(98)` — XLA's
+prebuilt helper kernels have no code object for the running GPU. The JIT path
+is unaffected, since everything there is compiled at run time.
+:::
 :::{tab-item} TPU
 Compilation targets a specific chip generation and slice topology. Name the
 topology:
@@ -137,11 +157,11 @@ slice shape.
 |---|---|---|
 | `-i`, `--input-model-path` | required | Bundle to compile |
 | `-o`, `--output-model-path` | required | Where to write the result |
-| `-p`, `--platform` | required | `cpu`, `cuda`, or `tpu` |
+| `-p`, `--platform` | required | `cpu`, `cuda`, `rocm`, or `tpu` |
 | `-l`, `--target-topology-label` | required | Manifest key for the executables |
 | `--target-topology` | | TPU mesh, e.g. `2x2x1`. Exclusive with the next flag |
 | `--serialized-topology` | | Path to a serialized `TopologyDescription` |
-| `--autotune-database-path` | | CUDA autotune results, file or directory |
+| `--autotune-database-path` | | GPU (CUDA or ROCm) autotune results, file or directory |
 | `--include-stablehlo` / `--strip-stablehlo` | include | Keep or drop the portable IR |
 | `-v`, `--version` | | Integer version subdirectory |
 | `--auto-timestamp` / `--no-auto-timestamp` | on | Timestamped subdirectory when `--version` is not given |
@@ -196,9 +216,21 @@ TF_ASSIGN_OR_RETURN(auto interpreter,
 ```
 :::
 :::{tab-item} gRPC server
-The standalone server does not yet expose `target_topology_label` or
-`allow_jit_fallback_for_aot` as flags. Until it does, serve AOT bundles
-through an embedding of the C++ `Interpreter` or use `ModelRunner`.
+```bash
+xla_serving_main_cpu \
+  --model_name=classifier \
+  --model_path=/tmp/classifier_aot \
+  --orbax_grpc_server_platform=cpu \
+  --target_topology_label=cpu_target \
+  --port=8500 \
+  --use_insecure_grpc_credentials=true
+```
+
+With `--model_config_file`, the one label applies to every model in the config.
+
+The server does not expose `allow_jit_fallback_for_aot`, so it keeps the
+runtime default of `false` — a mismatch fails loudly rather than falling back
+to JIT. To turn fallback on, embed the C++ `Interpreter` or use `ModelRunner`.
 :::
 ::::
 

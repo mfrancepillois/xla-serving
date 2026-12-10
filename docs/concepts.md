@@ -132,7 +132,7 @@ one.
 A JAX function is **lowered** for a set of platforms at export:
 
 ```python
-jax_export_kwargs={'platforms': ['cpu', 'cuda', 'tpu']}
+jax_export_kwargs={'platforms': ['cpu', 'cuda', 'rocm', 'tpu']}
 ```
 
 The manifest records the list. At load time the runtime picks the lowering
@@ -141,9 +141,11 @@ bundle on a platform it was not lowered for fails, with a message that says
 so. `xsm-cli show <dir> --details serving_default` prints the list under
 "Lowering platforms".
 
-The server flag `--orbax_grpc_server_platform` takes `cpu`, `cuda`, or `tpu`.
-The Python `TargetConfig` and `xsm-cli recompile --platform` use the same
-spelling; `gpu` is not accepted anywhere.
+The server flag `--orbax_grpc_server_platform` takes `cpu`, `cuda`, `rocm`, or
+`tpu`. The Python `TargetConfig` and `xsm-cli recompile --platform` use the same
+spelling; `gpu` is not accepted anywhere. `cuda` and `rocm` are distinct
+platforms here even though both map to PJRT's `gpu` client, and a binary built
+for one rejects the other at startup.
 
 JAX functions lowered for `cpu` can also act as host-side preprocessors in a
 pipeline whose main model runs on an accelerator. `examples/nnx_jax_preprocessor`
