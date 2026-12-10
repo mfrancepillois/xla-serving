@@ -308,6 +308,12 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
       options.tpu_num_premapped_partitions_per_device;
   TF_ASSIGN_OR_RETURN(client,
                       GetIfrtClient(pjrt_platform, ifrt_client_options));
+  // `cuda` and `rocm` share the `gpu` PJRT platform, so only the client knows.
+  if (pjrt_platform == "gpu" && client->platform_name() != orbax_platform) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "--orbax_grpc_server_platform=", orbax_platform,
+        " but this binary was built for '", client->platform_name(), "'."));
+  }
   LOG(INFO) << "Orbax Server initialized for Orbax platform: " << orbax_platform
             << " (Device count: " << client->device_count() << ")";
 

@@ -165,6 +165,13 @@ oci_image(
         "org.opencontainers.image.source": "https://github.com/openxla/xla-serving",
     },
     tags = ["manual"],
+    # The env, labels and repository here are NVIDIA-specific, so building this
+    # under `--config=rocm` would mislabel a ROCm binary. Use
+    # `xla_serving_image_rocm` instead.
+    target_compatible_with = select({
+        "@local_config_rocm//rocm:using_hipcc": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
     tars = [
         ":gpu_debian_deps_layer",
         ":xla_serving_gpu",
@@ -177,6 +184,54 @@ oci_push(
     image = ":xla_serving_image_gpu",
     repository = "us-docker.pkg.dev/xla-serving-engine/xla-serving/gpu-jax",
     tags = ["manual"],
+    target_compatible_with = select({
+        "@local_config_rocm//rocm:using_hipcc": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+# Define the ROCm Image. Shares the `xla_serving_gpu` tar and the Debian
+# runtime layer with the NVIDIA image above: one binary covers both backends
+# and `--config=rocm` selects ROCm. ROCm's shared libraries come from the binary
+# runfiles, so the image is self-contained; unlike NVIDIA, no userspace
+# libraries are host-injected, only the `/dev/kfd` and `/dev/dri` device nodes.
+oci_image(
+    name = "xla_serving_image_rocm",
+    base = "@distroless_base_nossl",
+    entrypoint = ["/runtime/serving/gcp/server/xla_serving_main_gpu"],
+    # ROCm's RUNPATH entries for `rocm_dist/lib` are relative, so they resolve
+    # against the working directory. Only that directory holds the versioned
+    # sonames; `_solib_x86_64` carries unversioned names alone. This is where
+    # `bazel run` chdirs to.
+    workdir = "/runtime/serving/gcp/server/xla_serving_main_gpu.runfiles/_main",
+    labels = {
+        "org.opencontainers.image.title": "XLA Serving Engine (ROCm)",
+        "org.opencontainers.image.description": "XLA Serving gRPC server for AMD GPU",
+        "org.opencontainers.image.source": "https://github.com/openxla/xla-serving",
+    },
+    tags = ["manual"],
+    # Mirror of the guard on `xla_serving_image_gpu`: only `--config=rocm`
+    # produces a binary this image can honestly describe.
+    target_compatible_with = select({
+        "@local_config_rocm//rocm:using_hipcc": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tars = [
+        ":gpu_debian_deps_layer",
+        ":xla_serving_gpu",
+    ],
+)
+
+# Define the ROCm Push destination
+oci_push(
+    name = "xla_serving_pusher_rocm",
+    image = ":xla_serving_image_rocm",
+    repository = "us-docker.pkg.dev/xla-serving-engine/xla-serving/gpu-jax-rocm",
+    tags = ["manual"],
+    target_compatible_with = select({
+        "@local_config_rocm//rocm:using_hipcc": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 # Package the TPU binary in tar layer.
